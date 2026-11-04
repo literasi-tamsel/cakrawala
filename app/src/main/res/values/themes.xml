@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Tema dasar aplikasi -->
+    <style name="Theme.Cakrawala" parent="android:Theme.Material.Light.NoActionBar" />
+
+    <!-- Tema khusus untuk Splash Screen (Untuk Android 11 ke bawah) -->
+    <style name="Theme.Cakrawala.Starting" parent="Theme.Cakrawala">
+        <!-- Mengatur warna latar belakang saat aplikasi pertama kali diklik (sebelum MainActivity siap) menjadi putih -->
+        <item name="android:windowBackground">@android:color/white</item>
+
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+    </style>
+</resources>

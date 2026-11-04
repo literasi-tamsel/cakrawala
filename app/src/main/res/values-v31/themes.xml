@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Tema khusus untuk Splash Screen (Khusus Android 12 ke atas) -->
+    <style name="Theme.Cakrawala.Starting" parent="Theme.Cakrawala">
+        <item name="android:windowBackground">@android:color/white</item>
+
+        <!-- MENCEGAH ANDROID 12 MENAMPILKAN IKON LAUNCHER DI TENGAH LAYAR -->
+        <!-- 1. Jadikan background splash bawaannya putih murni -->
+        <item name="android:windowSplashScreenBackground">@android:color/white</item>
+        <!-- 2. Ganti ikon yang melayang di tengah menjadi transparan (tak terlihat) -->
+        <item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>
+
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+    </style>
+</resources>
