@@ -15,7 +15,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
@@ -25,6 +28,8 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.NavType
+import androidx.navigation.navArgument
 import com.cakrawala.digitallibrary.ui.theme.CakrawalaTheme
 import kotlinx.coroutines.delay
 
@@ -36,7 +41,48 @@ class MainActivity : ComponentActivity() {
             CakrawalaTheme {
                 val navController = rememberNavController()
 
-                // Siapkan NavHost untuk mengontrol alur navigasi
+                // State global untuk menampung status autentikasi user
+                // Pada praktek nyatanya ini diambil dari DataStore/Preferences/Firebase Auth
+                var isLoggedIn by remember { mutableStateOf(false) }
+
+                // State global untuk menampilkan Pop Up Login
+                var showLoginPopup by remember { mutableStateOf(false) }
+
+                @Composable
+                fun ProtectedRoute(content: @Composable () -> Unit) {
+                    if (isLoggedIn) {
+                        content()
+                    } else {
+                        // Kalau belum login, kembalikan ke home atau tampilkan screen kosong
+                        // sambil memicu pop up (diatur di useEffect)
+                        LaunchedEffect(Unit) {
+                            showLoginPopup = true
+                            navController.popBackStack()
+                        }
+                    }
+                }
+
+                // Fungsi helper untuk melindungi route yang butuh login
+                fun requireLogin(action: () -> Unit) {
+                    if (isLoggedIn) {
+                        action() // Jika sudah login, eksekusi action
+                    } else {
+                        showLoginPopup = true // Jika belum, tampilkan pop up
+                    }
+                }
+
+                // Tampilkan Popup jika showLoginPopup = true
+                if (showLoginPopup) {
+                    LoginBottomSheet(
+                        onDismiss = { showLoginPopup = false }, // Batalkan
+                        onLoginSuccess = { 
+                            isLoggedIn = true // Set state menjadi sudah login
+                            showLoginPopup = false // Tutup popup
+                        }
+                    )
+                }
+
+                // NavHost untuk mengontrol alur navigasi
                 NavHost(
                     navController = navController,
                     startDestination = "splash"
@@ -67,7 +113,83 @@ class MainActivity : ComponentActivity() {
 
                     // Layar Beranda (Home)
                     composable("home") {
-                        HomeScreen()
+                        HomeScreen(navController, ::requireLogin)
+                    }
+
+                    // Layar Pencarian
+                    composable("search") {
+                        SearchScreen(navController)
+                    }
+
+                    // Layar Rak Saya (Library)
+                    composable("library") {
+                        ProtectedRoute {
+                            LibraryScreen(navController)
+                        }
+                    }
+
+                    // Layar Profil (Profile)
+                    composable("profile") {
+                        ProtectedRoute {
+                            ProfileScreen(navController)
+                        }
+                    }
+
+                    // Layar Katalog Buku
+                    composable("catalog") {
+                        CatalogScreen(navController)
+                    }
+
+                    // Layar Katalog Artikel
+                    composable("article_catalog") {
+                        ArticleCatalogScreen(navController)
+                    }
+
+                    // Layar Detail Artikel
+                    composable(
+                        "article_detail/{articleId}",
+                        arguments = listOf(navArgument("articleId") { type = NavType.IntType })
+                    ) { backStackEntry ->
+                        val articleId = backStackEntry.arguments?.getInt("articleId") ?: 1
+                        ArticleDetailScreen(navController, articleId)
+                    }
+
+                    // Layar Detail Buku (Book Detail)
+                    composable(
+                        "book_detail/{bookId}",
+                        arguments = listOf(navArgument("bookId") { type = NavType.IntType })
+                    ) { backStackEntry ->
+                        val bookId = backStackEntry.arguments?.getInt("bookId") ?: 1
+                        BookDetailScreen(navController, bookId)
+                    }
+
+                    // Layar Pembaca (Read Screen)
+                    composable(
+                        "read_screen/{bookId}",
+                        arguments = listOf(navArgument("bookId") { type = NavType.IntType })
+                    ) { backStackEntry ->
+                        val bookId = backStackEntry.arguments?.getInt("bookId") ?: 1
+                        ReadScreen(navController, bookId)
+                    }
+
+                    // Layar Pencarian Halaman PDF
+                    composable("search_page") {
+                        SearchPageScreen(navController)
+                    }
+
+                    // Layar Daftar Bookmark PDF
+                    composable("bookmark_list") {
+                        BookmarkListScreen(navController)
+                    }
+
+                    // Layar Tentang Aplikasi (About App)
+                    composable("about_app") {
+                        AboutAppScreen(navController)
+                    }
+
+                    // Layar Ulasan (Review)
+                    composable("review_app") {
+                        ReviewAppScreen(navController)
                     }
 
                     // Nanti bisa ditambahkan layar Login di sini

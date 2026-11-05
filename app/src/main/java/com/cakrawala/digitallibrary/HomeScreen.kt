@@ -23,50 +23,24 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.navigation.NavController
 import com.cakrawala.digitallibrary.ui.theme.Typography
 
-// Data models
-data class Book(
-    val title: String,
-    val author: String,
-    val rating: Double,
-    val imageRes: Int
-)
-
-data class Article(
-    val title: String,
-    val date: String,
-    val imageRes: Int
-)
+// Data models (moved to DummyData.kt)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HomeScreen() {
+fun HomeScreen(navController: NavController, requireLogin: (() -> Unit) -> Unit = { it() }) {
     val scrollState = rememberScrollState()
 
-    // Dummy data untuk buku
-    val recommendedBooks = listOf(
-        Book("Pulang Pergi", "Tere Liye", 4.3, R.drawable.buku3),
-        Book("Negeri 5 Menara", "A. Fuadi", 4.3, R.drawable.buku4),
-        Book("Rantau 1 Muara", "A. Fuadi", 4.3, R.drawable.buku5)
-    )
-
-    // Dummy data untuk artikel
-    val articles = listOf(
-        Article("Program Literasi Digital Cakrawala Resmi Dibuka", "12 Mei 2025", R.drawable.artikel1),
-        Article("Jadwal Layanan Peminjaman Bulan...", "8 Mei 2025", R.drawable.artikel2)
-    )
-
-    // Dummy data untuk buku populer
-    val popularBooks = listOf(
-        Book("Cantik Itu Luka", "Eka Kurniawan", 4.5, R.drawable.buku1), // Ganti dengan R.drawable.buku6 dll nanti
-        Book("Laskar Pelangi", "Andrea Hirata", 4.8, R.drawable.buku2), // Ganti
-        Book("Brianna dan Bottomwise", "Andrea Hirata", 4.6, R.drawable.buku3) // Ganti
-    )
+    // Ambil dummy data dari file DummyData.kt
+    val recommendedBooks = DummyData.recommendedBooks
+    val articles = DummyData.articles
+    val popularBooks = DummyData.popularBooks
 
     Scaffold(
         bottomBar = {
-            BottomNavigationBar()
+            BottomNavigationBar(navController, "home")
         }
     ) { paddingValues ->
         Column(
@@ -94,7 +68,9 @@ fun HomeScreen() {
                 Icon(
                     painter = painterResource(id = R.drawable.ic_profil),
                     contentDescription = "Profile",
-                    modifier = Modifier.size(32.dp)
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clickable { navController.navigate("profile") }
                 )
             }
 
@@ -143,7 +119,10 @@ fun HomeScreen() {
             Spacer(modifier = Modifier.height(24.dp))
 
             // Rekomendasi Section
-            SectionHeader(title = "Rekomendasi", onSeeAllClick = {})
+            SectionHeader(
+                title = "Rekomendasi", 
+                onSeeAllClick = { navController.navigate("catalog") }
+            )
             
             Spacer(modifier = Modifier.height(16.dp))
 
@@ -151,14 +130,21 @@ fun HomeScreen() {
                 horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 items(recommendedBooks) { book ->
-                    BookItem(book)
+                    BookItem(book, modifier = Modifier.clickable { 
+                        requireLogin {
+                            navController.navigate("book_detail/${book.id}") 
+                        }
+                    })
                 }
             }
 
             Spacer(modifier = Modifier.height(24.dp))
 
             // Artikel Section
-            SectionHeader(title = "Artikel", onSeeAllClick = {})
+            SectionHeader(
+                title = "Artikel", 
+                onSeeAllClick = { navController.navigate("article_catalog") }
+            )
 
             Spacer(modifier = Modifier.height(16.dp))
 
@@ -166,14 +152,24 @@ fun HomeScreen() {
                 horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 items(articles) { article ->
-                    ArticleItem(article)
+                    ArticleItem(
+                        article = article,
+                        modifier = Modifier.clickable {
+                            requireLogin {
+                                navController.navigate("article_detail/${article.id}")
+                            }
+                        }
+                    )
                 }
             }
 
             Spacer(modifier = Modifier.height(24.dp))
 
             // Populer Section
-            SectionHeader(title = "Populer", onSeeAllClick = {})
+            SectionHeader(
+                title = "Populer", 
+                onSeeAllClick = { navController.navigate("catalog") }
+            )
 
             Spacer(modifier = Modifier.height(16.dp))
 
@@ -181,7 +177,11 @@ fun HomeScreen() {
                 horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 items(popularBooks) { book ->
-                    BookItem(book)
+                    BookItem(book, modifier = Modifier.clickable { 
+                        requireLogin {
+                            navController.navigate("book_detail/${book.id}") 
+                        }
+                    })
                 }
             }
 
@@ -213,9 +213,9 @@ fun SectionHeader(title: String, onSeeAllClick: () -> Unit) {
 }
 
 @Composable
-fun BookItem(book: Book) {
+fun BookItem(book: Book, modifier: Modifier = Modifier) {
     Column(
-        modifier = Modifier.width(120.dp)
+        modifier = modifier.width(120.dp)
     ) {
         Image(
             painter = painterResource(id = book.imageRes),
@@ -262,10 +262,9 @@ fun BookItem(book: Book) {
 }
 
 @Composable
-fun ArticleItem(article: Article) {
+fun ArticleItem(article: Article, modifier: Modifier = Modifier) {
     Card(
-        modifier = Modifier
-            .width(260.dp),
+        modifier = modifier.width(260.dp),
         colors = CardDefaults.cardColors(containerColor = Color.White),
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
         shape = RoundedCornerShape(12.dp)
@@ -302,21 +301,28 @@ fun ArticleItem(article: Article) {
 }
 
 @Composable
-fun BottomNavigationBar() {
+fun BottomNavigationBar(navController: NavController, currentRoute: String) {
     NavigationBar(
         containerColor = Color.White,
         contentColor = Color.Gray
     ) {
         NavigationBarItem(
-            selected = true,
-            onClick = { /* TODO */ },
+            selected = currentRoute == "home",
+            onClick = { 
+                if (currentRoute != "home") {
+                    navController.navigate("home") {
+                        popUpTo("home") { inclusive = false }
+                        launchSingleTop = true
+                    }
+                }
+            },
             icon = { 
                 Icon(
                     painter = painterResource(id = R.drawable.ic_beranda),
                     contentDescription = "Beranda"
                 )
             },
-            label = { Text("Beranda", fontWeight = FontWeight.Bold) },
+            label = { Text("Beranda", fontWeight = if (currentRoute == "home") FontWeight.Bold else FontWeight.Normal) },
             colors = NavigationBarItemDefaults.colors(
                 selectedIconColor = Color(0xFF1A43BF),
                 selectedTextColor = Color(0xFF1A43BF),
@@ -326,31 +332,51 @@ fun BottomNavigationBar() {
             )
         )
         NavigationBarItem(
-            selected = false,
-            onClick = { /* TODO */ },
+            selected = currentRoute == "search",
+            onClick = { 
+                if (currentRoute != "search") {
+                    navController.navigate("search") {
+                        popUpTo("home") { inclusive = false }
+                        launchSingleTop = true
+                    }
+                }
+            },
             icon = { 
                 Icon(
                     painter = painterResource(id = R.drawable.ic_pencarian),
                     contentDescription = "Pencarian"
                 )
             },
-            label = { Text("Pencarian") },
+            label = { Text("Pencarian", fontWeight = if (currentRoute == "search") FontWeight.Bold else FontWeight.Normal) },
             colors = NavigationBarItemDefaults.colors(
+                selectedIconColor = Color(0xFF1A43BF),
+                selectedTextColor = Color(0xFF1A43BF),
+                indicatorColor = Color.Transparent,
                 unselectedIconColor = Color.Gray,
                 unselectedTextColor = Color.Gray
             )
         )
         NavigationBarItem(
-            selected = false,
-            onClick = { /* TODO */ },
+            selected = currentRoute == "library",
+            onClick = { 
+                if (currentRoute != "library") {
+                    navController.navigate("library") {
+                        popUpTo("home") { inclusive = false }
+                        launchSingleTop = true
+                    }
+                }
+            },
             icon = { 
                 Icon(
                     painter = painterResource(id = R.drawable.ic_rak),
                     contentDescription = "Rak Saya"
                 )
             },
-            label = { Text("Rak Saya") },
+            label = { Text("Rak Saya", fontWeight = if (currentRoute == "library") FontWeight.Bold else FontWeight.Normal) },
             colors = NavigationBarItemDefaults.colors(
+                selectedIconColor = Color(0xFF1A43BF),
+                selectedTextColor = Color(0xFF1A43BF),
+                indicatorColor = Color.Transparent,
                 unselectedIconColor = Color.Gray,
                 unselectedTextColor = Color.Gray
             )
@@ -361,5 +387,6 @@ fun BottomNavigationBar() {
 @Preview(showBackground = true)
 @Composable
 fun HomeScreenPreview() {
-    HomeScreen()
+    // Pass a dummy NavController for preview
+    HomeScreen(navController = androidx.navigation.compose.rememberNavController())
 }
