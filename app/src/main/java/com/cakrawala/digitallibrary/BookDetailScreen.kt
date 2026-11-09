@@ -1,5 +1,6 @@
 package com.cakrawala.digitallibrary
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -12,27 +13,53 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
+import coil.compose.AsyncImage
 
 @Composable
 fun BookDetailScreen(navController: NavController, bookId: Int) {
     val scrollState = rememberScrollState()
+    val context = LocalContext.current
+    val bookRepo = remember { com.cakrawala.digitallibrary.data.repository.BookRepository(context) }
+    val coroutineScope = rememberCoroutineScope()
+
+    val roomBook by bookRepo.getBookByIdFlow(bookId).collectAsState(initial = null)
+    val roomRecommended by bookRepo.getRecommendedBooksFlow().collectAsState(initial = emptyList<Book>())
+
+    // Ambil data buku dari Room Database SSOT, fallback ke DummyData
+    val book = roomBook ?: DummyData.allBooks.find { it.id == bookId } ?: DummyData.allBooks.firstOrNull()
     
-    // Temukan buku berdasarkan ID, jika tidak ketemu gunakan buku pertama sebagai default
-    val book = DummyData.allBooks.find { it.id == bookId } ?: DummyData.allBooks.first()
-    
-    // Data Rekomendasi di bagian bawah (tetap gunakan DummyData.recommendedBooks)
-    val recommendedBooks = DummyData.recommendedBooks
+    // Data Rekomendasi di bagian bawah
+    val recommendedBooks = if (roomRecommended.isNotEmpty()) roomRecommended else DummyData.recommendedBooks
+
+    if (book == null) {
+        // Tampilkan loading atau kosong jika data belum siap
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = Color(0xFF1A43BF))
+        }
+        return
+    }
+
+    val isWishlist = book.isWishlist || DummyData.isBookInWishlist(book.id)
+    val lastReadPage = remember(book.id) { DummyData.getLastReadPage(context, book.id) }
+    val readButtonText = if (lastReadPage > 1) "Lanjutkan Membaca (Halaman $lastReadPage)" else "Baca Sekarang"
+
+    var isDownloaded by remember { mutableStateOf(false) }
+    LaunchedEffect(book.id) {
+        isDownloaded = bookRepo.isBookDownloaded(book.id)
+    }
 
     Scaffold(
         bottomBar = {
@@ -43,25 +70,60 @@ fun BookDetailScreen(navController: NavController, bookId: Int) {
                     .padding(24.dp)
             ) {
                 Button(
-                    onClick = { navController.navigate("read_screen/${book.id}") },
+                    onClick = { 
+                        navController.navigate("read_screen/${book.id}") 
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(50.dp),
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1A43BF))
                 ) {
-                    Text("Baca Sekarang", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
+                    Text(readButtonText, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
                 }
                 Spacer(modifier = Modifier.height(12.dp))
                 OutlinedButton(
-                    onClick = { /* TODO: Aksi Simpan */ },
+                    onClick = {
+                        coroutineScope.launch {
+                            bookRepo.toggleWishlist(book.id)
+                        }
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(50.dp),
                     shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.Black)
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (isWishlist) Color(0xFFEFF6FF) else Color.White,
+                        contentColor = if (isWishlist) Color(0xFF1A43BF) else Color.Black
+                    ),
+                    border = BorderStroke(1.dp, if (isWishlist) Color(0xFF1A43BF) else Color(0xFFCBD5E1))
                 ) {
-                    Text("Simpan ke Rak Saya", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text(
+                        text = if (isWishlist) "Tersimpan di Wishlist" else "Simpan ke Rak Saya",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp
+                    )
+                }
+
+                if (isDownloaded) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    TextButton(
+                        onClick = {
+                            coroutineScope.launch {
+                                bookRepo.deleteDownloadedPdf(book.id)
+                                isDownloaded = false
+                                android.widget.Toast.makeText(context, "File unduhan PDF berhasil dihapus dari perangkat", android.widget.Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(36.dp)
+                    ) {
+                        Text(
+                            text = "Hapus File Unduhan (${book.size})",
+                            color = Color(0xFFD32F2F),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }
@@ -76,29 +138,64 @@ fun BookDetailScreen(navController: NavController, bookId: Int) {
         ) {
             Spacer(modifier = Modifier.height(24.dp))
             
-            // Top Bar (Back Button)
-            Icon(
-                painter = painterResource(id = R.drawable.ic_arrow_back),
-                contentDescription = "Back",
-                modifier = Modifier
-                    .size(28.dp)
-                    .clickable { navController.popBackStack() }
-            )
+            // Top Bar (Back Button & Like/Wishlist Icon)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_arrow_back),
+                    contentDescription = "Back",
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clickable { navController.popBackStack() }
+                )
+
+                IconButton(
+                    onClick = {
+                        coroutineScope.launch {
+                            bookRepo.toggleWishlist(book.id)
+                        }
+                    }
+                ) {
+                    Icon(
+                        painter = painterResource(id = if (isWishlist) R.drawable.ic_like_filled else R.drawable.ic_like),
+                        contentDescription = "Like / Wishlist",
+                        tint = if (isWishlist) Color(0xFFD32F2F) else Color.DarkGray,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+            }
             
             Spacer(modifier = Modifier.height(24.dp))
             
             // Book Info Header
             Row(modifier = Modifier.fillMaxWidth()) {
                 // Cover Buku
-                Image(
-                    painter = painterResource(id = book.imageRes),
-                    contentDescription = "Cover Buku",
-                    modifier = Modifier
-                        .width(120.dp)
-                        .height(180.dp)
-                        .clip(RoundedCornerShape(8.dp)),
-                    contentScale = ContentScale.Crop
-                )
+                if (!book.coverUrl.isNullOrEmpty()) {
+                    AsyncImage(
+                        model = book.coverUrl,
+                        contentDescription = "Cover Buku",
+                        modifier = Modifier
+                            .width(120.dp)
+                            .height(180.dp)
+                            .clip(RoundedCornerShape(8.dp)),
+                        contentScale = ContentScale.Crop,
+                        error = painterResource(id = book.imageRes),
+                        placeholder = painterResource(id = book.imageRes)
+                    )
+                } else {
+                    Image(
+                        painter = painterResource(id = book.imageRes),
+                        contentDescription = "Cover Buku",
+                        modifier = Modifier
+                            .width(120.dp)
+                            .height(180.dp)
+                            .clip(RoundedCornerShape(8.dp)),
+                        contentScale = ContentScale.Crop
+                    )
+                }
                 
                 Spacer(modifier = Modifier.width(16.dp))
                 
