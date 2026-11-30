@@ -9,7 +9,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -24,6 +24,15 @@ import androidx.navigation.NavController
 
 @Composable
 fun ArticleCatalogScreen(navController: NavController) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val articleRepo = remember { com.cakrawala.digitallibrary.data.repository.ArticleRepository(context) }
+    val roomArticles by articleRepo.getAllArticlesFlow().collectAsState(initial = emptyList<Article>())
+    val articles = if (roomArticles.isNotEmpty()) roomArticles else DummyData.articles
+
+    LaunchedEffect(Unit) {
+        articleRepo.syncArticles()
+    }
+
     Scaffold(
         topBar = {
             Row(
@@ -57,7 +66,8 @@ fun ArticleCatalogScreen(navController: NavController) {
                     contentDescription = "Profile",
                     modifier = Modifier
                         .size(32.dp)
-                        .clickable { navController.navigate("profile") }
+                        .clickable { navController.navigate("profile") },
+                    tint = Color(0xFF1A43BF)
                 )
             }
         },
@@ -71,7 +81,7 @@ fun ArticleCatalogScreen(navController: NavController) {
             contentPadding = PaddingValues(horizontal = 24.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            items(DummyData.articles) { article ->
+            items(articles) { article ->
                 CatalogArticleItem(
                     article = article,
                     modifier = Modifier.clickable { navController.navigate("article_detail/${article.id}") }
@@ -89,14 +99,27 @@ fun CatalogArticleItem(article: Article, modifier: Modifier = Modifier) {
             .border(1.dp, Color(0xFFEEEEEE), RoundedCornerShape(12.dp))
             .padding(12.dp)
     ) {
-        Image(
-            painter = painterResource(id = article.imageRes),
-            contentDescription = article.title,
-            modifier = Modifier
-                .size(100.dp)
-                .clip(RoundedCornerShape(8.dp)),
-            contentScale = ContentScale.Crop
-        )
+        if (!article.imageUrl.isNullOrEmpty()) {
+            coil.compose.AsyncImage(
+                model = article.imageUrl,
+                contentDescription = article.title,
+                modifier = Modifier
+                    .size(100.dp)
+                    .clip(RoundedCornerShape(8.dp)),
+                contentScale = ContentScale.Crop,
+                error = painterResource(id = article.imageRes),
+                placeholder = painterResource(id = article.imageRes)
+            )
+        } else {
+            Image(
+                painter = painterResource(id = article.imageRes),
+                contentDescription = article.title,
+                modifier = Modifier
+                    .size(100.dp)
+                    .clip(RoundedCornerShape(8.dp)),
+                contentScale = ContentScale.Crop
+            )
+        }
 
         Spacer(modifier = Modifier.width(16.dp))
 
@@ -115,7 +138,7 @@ fun CatalogArticleItem(article: Article, modifier: Modifier = Modifier) {
             Spacer(modifier = Modifier.height(8.dp))
             
             Text(
-                text = article.date,
+                text = com.cakrawala.digitallibrary.data.local.entity.formatDateString(article.date),
                 fontSize = 12.sp,
                 color = Color.Gray
             )

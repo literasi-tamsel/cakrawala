@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "525372677595",
+    "project_id": "cakrawala-digital-library",
+    "storage_bucket": "cakrawala-digital-library.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:525372677595:android:119f1815a2ad781a2a9bfe",
+        "android_client_info": {
+          "package_name": "com.cakrawala.digitallibrary"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "525372677595-va23rc349bc67h78j6gm9c8sg7fr9mn7.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.cakrawala.digitallibrary",
+            "certificate_hash": "9fc8e693de8fa182dc8745bb8f6da865705c79fb"
+          }
+        },
+        {
+          "client_id": "525372677595-sa55kmemdopmr2f1ilt5ibvosgipaqa1.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBhaVMuJhsWRzLSFB73iLVFWLEmiOu8YvE"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "525372677595-sa55kmemdopmr2f1ilt5ibvosgipaqa1.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -10,6 +10,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -21,28 +22,88 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
+import coil.compose.AsyncImage
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CatalogScreen(navController: NavController, categoryTitle: String = "Buku") {
-    
-    // State untuk filter
-    var activeFilterCount by remember { mutableStateOf(1) }
-    var isTersediaSelected by remember { mutableStateOf(true) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val bookRepo = remember { com.cakrawala.digitallibrary.data.repository.BookRepository(context) }
+    val roomBooks by bookRepo.getAllBooksFlow().collectAsState(initial = emptyList<Book>())
+
+    var isRefreshing by remember { mutableStateOf(false) }
+
+    fun doRefresh() {
+        coroutineScope.launch {
+            isRefreshing = true
+            bookRepo.syncBooks()
+            isRefreshing = false
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        doRefresh()
+    }
+
+    val decodedCategory = remember(categoryTitle) {
+        try {
+            java.net.URLDecoder.decode(categoryTitle, "UTF-8")
+        } catch (e: Exception) {
+            categoryTitle
+        }
+    }
+
+    // Deduplikasi ketat koleksi buku & filter jika kategori spesifik dipilih
+    val allUniqueBooks = (if (roomBooks.isNotEmpty()) roomBooks else DummyData.allBooks)
+        .let { list ->
+            if (decodedCategory.isNotEmpty() && decodedCategory != "Buku" && decodedCategory != "Semua") {
+                list.filter { it.category.trim().equals(decodedCategory.trim(), ignoreCase = true) }
+            } else {
+                list
+            }
+        }
+        .distinctBy { it.id }
+        .distinctBy { it.title.trim().lowercase() }
+
+    var selectedCategories by remember(decodedCategory) { mutableStateOf(emptySet<String>()) }
+    var isTersediaSelected by remember { mutableStateOf(false) }
+    val filteredBooks = allUniqueBooks.filter { book ->
+        (selectedCategories.isEmpty() || book.category in selectedCategories) &&
+            (!isTersediaSelected || !book.pdfUrl.isNullOrBlank())
+    }
+
+    // Pagination: Memuat buku per batch (10 buku per halaman) agar tidak membebani memori
+    var pageSize by remember { mutableIntStateOf(10) }
+    val lazyListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val paginatedBooks = filteredBooks.take(pageSize)
+
+    LaunchedEffect(selectedCategories, isTersediaSelected) {
+        pageSize = 10
+        lazyListState.scrollToItem(0)
+    }
+
+    LaunchedEffect(lazyListState.firstVisibleItemIndex) {
+        val lastVisible = lazyListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+        if (lastVisible >= paginatedBooks.size - 2 && pageSize < filteredBooks.size) {
+            pageSize += 10
+        }
+    }
     
     // State untuk memunculkan BottomSheet Filter
     var showFilterSheet by remember { mutableStateOf(false) }
 
     if (showFilterSheet) {
         FilterBottomSheet(
+            availableCategories = allUniqueBooks.map { it.category }.distinct().sorted(),
+            selectedCategories = selectedCategories,
             onDismiss = { showFilterSheet = false },
-            onApply = { 
-                // Simulasi menerapkan filter
-                activeFilterCount = (1..3).random() 
+            onApply = { categories ->
+                selectedCategories = categories
                 showFilterSheet = false 
             },
             onReset = {
-                activeFilterCount = 0
+                selectedCategories = emptySet()
                 showFilterSheet = false
             }
         )
@@ -69,7 +130,7 @@ fun CatalogScreen(navController: NavController, categoryTitle: String = "Buku") 
                 Spacer(modifier = Modifier.width(16.dp))
                 
                 Text(
-                    text = categoryTitle,
+                    text = decodedCategory,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color.Black
@@ -77,12 +138,18 @@ fun CatalogScreen(navController: NavController, categoryTitle: String = "Buku") 
             }
         }
     ) { paddingValues ->
-        Column(
+        androidx.compose.material3.pulltorefresh.PullToRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = { doRefresh() },
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.White)
                 .padding(paddingValues)
         ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.White)
+            ) {
             // Filter Buttons Row
             Row(
                 modifier = Modifier
@@ -109,6 +176,7 @@ fun CatalogScreen(navController: NavController, categoryTitle: String = "Buku") 
                     }
 
                     // Badge Angka di sudut kanan atas
+                    val activeFilterCount = selectedCategories.size + if (isTersediaSelected) 1 else 0
                     if (activeFilterCount > 0) {
                         Box(
                             modifier = Modifier
@@ -150,25 +218,67 @@ fun CatalogScreen(navController: NavController, categoryTitle: String = "Buku") 
             Spacer(modifier = Modifier.height(16.dp))
 
             // List Buku
-            LazyColumn(
-                contentPadding = PaddingValues(start = 24.dp, end = 24.dp, bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(24.dp)
-            ) {
-                items(DummyData.allBooks) { book ->
-                    CatalogBookItem(
-                        book = book,
-                        onClick = { navController.navigate("book_detail/${book.id}") }
+            if (filteredBooks.isEmpty() && !isRefreshing) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (allUniqueBooks.isEmpty()) {
+                            "Belum ada buku dalam kategori $decodedCategory."
+                        } else {
+                            "Tidak ada buku yang cocok dengan filter ini."
+                        },
+                        fontSize = 15.sp,
+                        color = Color.Gray,
+                        fontWeight = FontWeight.Medium
                     )
+                }
+            } else {
+                LazyColumn(
+                    state = lazyListState,
+                    contentPadding = PaddingValues(start = 24.dp, end = 24.dp, bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(24.dp)
+                ) {
+                    items(paginatedBooks) { book ->
+                        CatalogBookItem(
+                            book = book,
+                            onClick = { navController.navigate("book_detail/${book.id}") }
+                        )
+                    }
+
+                    if (pageSize < filteredBooks.size) {
+                        item {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(24.dp),
+                                    color = Color(0xFF1A43BF),
+                                    strokeWidth = 2.dp
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 }
+}
 
 @Composable
 fun CatalogBookItem(book: Book, onClick: () -> Unit) {
-    // State untuk ikon love (wishlist/favorite)
-    var isFavorite by remember { mutableStateOf(book.id == 1 || book.id == 4) } // Dummy: jadikan beberapa buku true
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val bookRepo = remember { com.cakrawala.digitallibrary.data.repository.BookRepository(context) }
+    val coroutineScope = rememberCoroutineScope()
+    // Status wishlist dari Room / DummyData
+    val isWishlist = book.isWishlist || DummyData.isBookInWishlist(book.id)
 
     Row(
         modifier = Modifier
@@ -176,15 +286,29 @@ fun CatalogBookItem(book: Book, onClick: () -> Unit) {
             .clickable { onClick() }
     ) {
         // Cover Image
-        Image(
-            painter = painterResource(id = book.imageRes),
-            contentDescription = book.title,
-            modifier = Modifier
-                .width(100.dp)
-                .height(150.dp)
-                .clip(RoundedCornerShape(8.dp)),
-            contentScale = ContentScale.Crop
-        )
+        if (!book.coverUrl.isNullOrEmpty()) {
+            AsyncImage(
+                model = book.coverUrl,
+                contentDescription = book.title,
+                modifier = Modifier
+                    .width(100.dp)
+                    .height(150.dp)
+                    .clip(RoundedCornerShape(8.dp)),
+                contentScale = ContentScale.Crop,
+                error = painterResource(id = book.imageRes),
+                placeholder = painterResource(id = book.imageRes)
+            )
+        } else {
+            Image(
+                painter = painterResource(id = book.imageRes),
+                contentDescription = book.title,
+                modifier = Modifier
+                    .width(100.dp)
+                    .height(150.dp)
+                    .clip(RoundedCornerShape(8.dp)),
+                contentScale = ContentScale.Crop
+            )
+        }
 
         Spacer(modifier = Modifier.width(16.dp))
 
@@ -227,12 +351,16 @@ fun CatalogBookItem(book: Book, onClick: () -> Unit) {
                 .padding(bottom = 8.dp)
         ) {
             Icon(
-                painter = painterResource(id = if (isFavorite) R.drawable.ic_like_filled else R.drawable.ic_like), 
+                painter = painterResource(id = if (isWishlist) R.drawable.ic_like_filled else R.drawable.ic_like), 
                 contentDescription = "Favorite",
-                tint = if (isFavorite) Color(0xFFD32F2F) else Color.DarkGray, // Merah jika true, abu-abu jika false
+                tint = if (isWishlist) Color(0xFFD32F2F) else Color.DarkGray, // Merah jika true, abu-abu jika false
                 modifier = Modifier
                     .size(24.dp)
-                    .clickable { isFavorite = !isFavorite }
+                    .clickable {
+                        coroutineScope.launch {
+                            bookRepo.toggleWishlist(book.id)
+                        }
+                    }
             )
         }
     }
@@ -241,10 +369,14 @@ fun CatalogBookItem(book: Book, onClick: () -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun FilterBottomSheet(
+    availableCategories: List<String>,
+    selectedCategories: Set<String>,
     onDismiss: () -> Unit,
-    onApply: () -> Unit,
+    onApply: (Set<String>) -> Unit,
     onReset: () -> Unit
 ) {
+    var draftSelectedCategories by remember(selectedCategories) { mutableStateOf(selectedCategories) }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = Color.White,
@@ -294,32 +426,29 @@ fun FilterBottomSheet(
                     color = Color.Black
                 )
                 Text(
-                    text = "Lihat semua",
+                    text = "Pilih semua",
                     fontSize = 14.sp,
                     color = Color.DarkGray,
-                    modifier = Modifier.clickable { /* TODO */ }
+                    modifier = Modifier.clickable { draftSelectedCategories = availableCategories.toSet() }
                 )
             }
 
             Spacer(modifier = Modifier.height(16.dp))
 
             // Pilihan Filter Menggunakan FlowRow
-            val filterOptions = listOf("Anak", "Fiksi", "Ilmiah", "Sains", "Teknologi", "Sejarah")
-            var selectedOptions by remember { mutableStateOf(setOf<String>()) }
-
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                filterOptions.forEach { option ->
-                    val isSelected = selectedOptions.contains(option)
+                availableCategories.forEach { option ->
+                    val isSelected = draftSelectedCategories.contains(option)
                     OutlinedButton(
                         onClick = {
-                            selectedOptions = if (isSelected) {
-                                selectedOptions - option
+                            draftSelectedCategories = if (isSelected) {
+                                draftSelectedCategories - option
                             } else {
-                                selectedOptions + option
+                                draftSelectedCategories + option
                             }
                         },
                         shape = RoundedCornerShape(16.dp),
@@ -343,7 +472,7 @@ fun FilterBottomSheet(
             ) {
                 OutlinedButton(
                     onClick = {
-                        selectedOptions = emptySet()
+                        draftSelectedCategories = emptySet()
                         onReset()
                     },
                     modifier = Modifier
@@ -356,7 +485,7 @@ fun FilterBottomSheet(
                 }
 
                 Button(
-                    onClick = onApply,
+                    onClick = { onApply(draftSelectedCategories) },
                     modifier = Modifier
                         .weight(1f)
                         .height(50.dp),

@@ -18,8 +18,10 @@ import androidx.navigation.NavController
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReviewAppScreen(navController: NavController) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     var reviewText by remember { mutableStateOf("") }
-    var selectedRating by remember { mutableStateOf(0) }
+    var selectedRating by remember { mutableStateOf(5) }
+    var isSubmitting by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -119,9 +121,24 @@ fun ReviewAppScreen(navController: NavController) {
             
             Button(
                 onClick = { 
-                    /* TODO: Kirim Ulasan */ 
-                    navController.popBackStack()
+                    if (selectedRating == 0) {
+                        android.widget.Toast.makeText(context, "Silakan pilih bintang penilaian", android.widget.Toast.LENGTH_SHORT).show()
+                        return@Button
+                    }
+                    isSubmitting = true
+                    DummyData.sendReview(
+                        context = context,
+                        rating = selectedRating,
+                        reviewText = reviewText
+                    ) { success, msg ->
+                        isSubmitting = false
+                        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                        if (success) {
+                            navController.popBackStack()
+                        }
+                    }
                 },
+                enabled = !isSubmitting,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(50.dp),
@@ -130,7 +147,11 @@ fun ReviewAppScreen(navController: NavController) {
                     containerColor = Color(0xFF1A43BF)
                 )
             ) {
-                Text("Kirim Ulasan", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
+                if (isSubmitting) {
+                    CircularProgressIndicator(color = Color.White, modifier = Modifier.size(24.dp))
+                } else {
+                    Text("Kirim Ulasan", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
+                }
             }
         }
     }

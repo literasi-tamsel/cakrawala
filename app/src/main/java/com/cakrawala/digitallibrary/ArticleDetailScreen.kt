@@ -8,7 +8,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -19,13 +19,31 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
+import coil.compose.AsyncImage
 
 @Composable
 fun ArticleDetailScreen(navController: NavController, articleId: Int) {
     val scrollState = rememberScrollState()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val articleRepo = remember { com.cakrawala.digitallibrary.data.repository.ArticleRepository(context) }
+    var roomArticle by remember { mutableStateOf<Article?>(null) }
+
+    LaunchedEffect(articleId) {
+        val loaded = articleRepo.getArticleById(articleId)
+        if (loaded != null) {
+            roomArticle = loaded
+        }
+    }
     
-    // Cari artikel berdasarkan ID, jika tidak ada gunakan artikel pertama sebagai fallback
-    val article = DummyData.articles.find { it.id == articleId } ?: DummyData.articles.first()
+    // Cari artikel dari Room DB SSOT, fallback ke DummyData
+    val article = roomArticle ?: DummyData.articles.find { it.id == articleId } ?: DummyData.articles.firstOrNull()
+
+    if (article == null) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = Color(0xFF1A43BF))
+        }
+        return
+    }
 
     Scaffold { paddingValues ->
         Column(
@@ -67,7 +85,8 @@ fun ArticleDetailScreen(navController: NavController, articleId: Int) {
                     contentDescription = "Profile",
                     modifier = Modifier
                         .size(32.dp)
-                        .clickable { navController.navigate("profile") }
+                        .clickable { navController.navigate("profile") },
+                    tint = Color(0xFF1A43BF)
                 )
             }
 
@@ -86,7 +105,7 @@ fun ArticleDetailScreen(navController: NavController, articleId: Int) {
 
             // Article Date
             Text(
-                text = article.date,
+                text = com.cakrawala.digitallibrary.data.local.entity.formatDateString(article.date),
                 fontSize = 14.sp,
                 color = Color.Gray
             )
@@ -94,15 +113,29 @@ fun ArticleDetailScreen(navController: NavController, articleId: Int) {
             Spacer(modifier = Modifier.height(24.dp))
 
             // Article Image / Banner
-            Image(
-                painter = painterResource(id = article.imageRes),
-                contentDescription = article.title,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(200.dp)
-                    .clip(RoundedCornerShape(12.dp)),
-                contentScale = ContentScale.Crop
-            )
+            if (!article.imageUrl.isNullOrEmpty()) {
+                AsyncImage(
+                    model = article.imageUrl,
+                    contentDescription = article.title,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(200.dp)
+                        .clip(RoundedCornerShape(12.dp)),
+                    contentScale = ContentScale.Crop,
+                    error = painterResource(id = article.imageRes),
+                    placeholder = painterResource(id = article.imageRes)
+                )
+            } else {
+                Image(
+                    painter = painterResource(id = article.imageRes),
+                    contentDescription = article.title,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(200.dp)
+                        .clip(RoundedCornerShape(12.dp)),
+                    contentScale = ContentScale.Crop
+                )
+            }
 
             Spacer(modifier = Modifier.height(24.dp))
 

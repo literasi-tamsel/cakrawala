@@ -1,16 +1,20 @@
 package com.cakrawala.digitallibrary
 
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
@@ -18,7 +22,9 @@ import androidx.navigation.NavController
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SearchPageScreen(navController: NavController) {
+    val context = LocalContext.current
     var pageQuery by remember { mutableStateOf("") }
+    val totalPages = navController.previousBackStackEntry?.savedStateHandle?.get<Int>("total_pages") ?: 1
 
     Scaffold(
         topBar = {
@@ -26,6 +32,7 @@ fun SearchPageScreen(navController: NavController) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(Color.White)
+                    .statusBarsPadding()
                     .padding(horizontal = 24.dp, vertical = 16.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -36,6 +43,13 @@ fun SearchPageScreen(navController: NavController) {
                         .size(28.dp)
                         .clickable { navController.popBackStack() },
                     tint = Color.Black
+                )
+                Spacer(modifier = Modifier.width(16.dp))
+                Text(
+                    text = "Lompat ke Halaman",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.Black
                 )
             }
         }
@@ -59,25 +73,31 @@ fun SearchPageScreen(navController: NavController) {
             Spacer(modifier = Modifier.height(16.dp))
             
             Text(
-                text = "Masukkan nomor halaman yang ingin dibuka.",
+                text = if (totalPages > 1) "Masukkan nomor halaman antara 1 hingga $totalPages." else "Masukkan nomor halaman yang ingin Anda buka.",
                 fontSize = 14.sp,
                 color = Color.Gray
             )
             
             Spacer(modifier = Modifier.height(32.dp))
             
-            // Search Input
+            // Input nomor halaman
             OutlinedTextField(
                 value = pageQuery,
-                onValueChange = { pageQuery = it },
-                placeholder = { Text("Masukkan nomor halaman, contoh: 2", color = Color.Gray, fontSize = 14.sp) },
+                onValueChange = { 
+                    if (it.all { char -> char.isDigit() }) {
+                        pageQuery = it
+                    }
+                },
+                placeholder = { Text(if (totalPages > 1) "Contoh: 1 - $totalPages" else "Contoh: 18", color = Color.Gray, fontSize = 14.sp) },
                 leadingIcon = {
                     Icon(
                         painter = painterResource(id = R.drawable.ic_pencarian),
                         contentDescription = "Search",
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(20.dp),
+                        tint = Color(0xFF1A43BF)
                     )
                 },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
                 colors = OutlinedTextFieldDefaults.colors(
@@ -93,8 +113,17 @@ fun SearchPageScreen(navController: NavController) {
             
             Button(
                 onClick = { 
-                    /* TODO: Navigasi ke halaman spesifik di PDF */
-                    navController.popBackStack()
+                    val targetPage = pageQuery.trim().toIntOrNull()
+                    if (targetPage != null && targetPage > 0) {
+                        if (totalPages > 1 && targetPage > totalPages) {
+                            Toast.makeText(context, "Nomor halaman maksimal adalah $totalPages", Toast.LENGTH_SHORT).show()
+                        } else {
+                            navController.previousBackStackEntry?.savedStateHandle?.set("target_page", targetPage)
+                            navController.popBackStack()
+                        }
+                    } else {
+                        Toast.makeText(context, "Masukkan nomor halaman yang valid", Toast.LENGTH_SHORT).show()
+                    }
                 },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -102,7 +131,7 @@ fun SearchPageScreen(navController: NavController) {
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1A43BF))
             ) {
-                Text("Cari halaman", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
+                Text("Buka Halaman", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
             }
         }
     }

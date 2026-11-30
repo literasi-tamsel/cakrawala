@@ -6,6 +6,7 @@ import com.cakrawala.digitallibrary.Book
 import com.cakrawala.digitallibrary.DummyData
 import com.cakrawala.digitallibrary.R
 import com.cakrawala.digitallibrary.data.local.CakrawalaDatabase
+import com.cakrawala.digitallibrary.data.remote.api.ServerConfig
 import com.cakrawala.digitallibrary.data.local.dao.BookDao
 import com.cakrawala.digitallibrary.data.local.entity.BookEntity
 import com.cakrawala.digitallibrary.data.local.entity.toBook
@@ -22,9 +23,9 @@ import kotlinx.coroutines.withContext
 
 class BookRepository(
     private val context: Context,
-    private val bookDao: BookDao = CakrawalaDatabase.getDatabase(context).bookDao(),
-    private val apiService: CakrawalaApiService = ApiClient.getApiService(context)
+    private val bookDao: BookDao = CakrawalaDatabase.getDatabase(context).bookDao()
 ) {
+    private val apiService: CakrawalaApiService get() = ApiClient.getApiService(context)
 
     private val defaultDrawables = listOf(
         R.drawable.buku1,
@@ -38,23 +39,67 @@ class BookRepository(
     )
 
     fun getAllBooksFlow(): Flow<List<Book>> = bookDao.getAllBooksFlow().map { entities ->
-        entities.map { it.toBook() }
+        entities.map { it.toBook() }.distinctBy { it.id }.distinctBy { it.title.trim().lowercase() }
     }
 
     fun getRecommendedBooksFlow(): Flow<List<Book>> = bookDao.getRecommendedBooksFlow().map { entities ->
-        entities.map { it.toBook() }
+        entities.map { it.toBook() }.distinctBy { it.id }.distinctBy { it.title.trim().lowercase() }
     }
 
+    fun getBooksByCategoryFlow(category: String, excludeBookId: Int = -1): Flow<List<Book>> =
+        bookDao.getBooksByCategoryFlow(category, excludeBookId).map { entities ->
+            entities.map { it.toBook() }.distinctBy { it.id }.distinctBy { it.title.trim().lowercase() }
+        }
+
     fun getPopularBooksFlow(): Flow<List<Book>> = bookDao.getPopularBooksFlow().map { entities ->
-        entities.map { it.toBook() }
+        entities.map { it.toBook() }.distinctBy { it.id }.distinctBy { it.title.trim().lowercase() }
     }
 
     fun getWishlistBooksFlow(): Flow<List<Book>> = bookDao.getWishlistBooksFlow().map { entities ->
-        entities.map { it.toBook() }
+        entities.map { it.toBook() }.distinctBy { it.id }.distinctBy { it.title.trim().lowercase() }
     }
 
     fun getReadingHistoryBooksFlow(): Flow<List<Book>> = bookDao.getReadingHistoryBooksFlow().map { entities ->
-        entities.map { it.toBook() }
+        entities.map { it.toBook() }.distinctBy { it.id }.distinctBy { it.title.trim().lowercase() }
+    }
+
+    fun searchBooksFlow(query: String): Flow<List<Book>> = bookDao.searchBooksFlow(query).map { entities ->
+        entities.map { it.toBook() }.distinctBy { it.id }.distinctBy { it.title.trim().lowercase() }
+    }
+
+    suspend fun searchBooksLocalAndServer(query: String): List<Book> = withContext(Dispatchers.IO) {
+        val local = bookDao.searchBooks(query).map { it.toBook() }
+        try {
+            val response = apiService.getBooks(search = query)
+            if (response.isSuccessful && response.body()?.data != null) {
+                val remoteDtos = response.body()!!.data!!
+                val remoteBooks = remoteDtos.mapIndexed { index, dto ->
+                    Book(
+                        id = dto.id,
+                        title = dto.title ?: "Buku",
+                        author = dto.author ?: "Penulis",
+                        rating = dto.rating ?: 4.3,
+                        imageRes = defaultDrawables[index % defaultDrawables.size],
+                        coverUrl = dto.coverUrl?.let { normalizeUrl(it) },
+                        pdfUrl = (dto.pdfUrl ?: dto.fileUrl)?.let { normalizeUrl(it) },
+                        pages = dto.pages ?: "124 Halaman",
+                        size = dto.size ?: "25.6 MB",
+                        category = dto.category ?: "Umum",
+                        synopsis = dto.synopsis ?: ""
+                    )
+                }
+                (local + remoteBooks).distinctBy { it.id }.distinctBy { it.title.trim().lowercase() }
+            } else {
+                local
+            }
+        } catch (e: Exception) {
+            local
+        }
+    }
+
+    suspend fun getPagedBooks(page: Int, perPage: Int): List<Book> = withContext(Dispatchers.IO) {
+        val offset = (page - 1).coerceAtLeast(0) * perPage
+        bookDao.getPagedBooks(perPage, offset).map { it.toBook() }
     }
 
     suspend fun getBookById(id: Int): Book? = withContext(Dispatchers.IO) {
@@ -111,7 +156,7 @@ class BookRepository(
                     val lastPage = DummyData.getLastReadPage(context, b.id)
                     b.toEntity(
                         lastReadPage = lastPage,
-                        totalPages = 100,
+                        totalPages = 1,
                         lastReadTimestamp = if (b.progress > 0) System.currentTimeMillis() else 0L
                     )
                 }
@@ -125,7 +170,23 @@ class BookRepository(
                 if (remoteBooks.isNotEmpty()) {
                     val currentEntities = bookDao.getAllBooks().associateBy { it.id }
 
-                    val entitiesToInsert = remoteBooks.mapIndexed { index, dto ->
+                    // Deteksi buku baru untuk Push Notification
+                    if (currentEntities.isNotEmpty()) {
+                        val newlyAdded = remoteBooks.filter { !currentEntities.containsKey(it.id) }
+                        if (newlyAdded.isNotEmpty()) {
+                            val firstNew = newlyAdded.first()
+                            com.cakrawala.digitallibrary.data.sync.CakrawalaNotificationHelper.showNewBookNotification(
+                                context,
+                                firstNew.title ?: "Buku Baru",
+                                firstNew.author ?: "Penulis"
+                            )
+                        }
+                    }
+
+                    // Deduplikasi data remote
+                    val uniqueRemote = remoteBooks.distinctBy { it.id }.distinctBy { it.title?.trim()?.lowercase() }
+
+                    val entitiesToInsert = uniqueRemote.mapIndexed { index, dto ->
                         val existing = currentEntities[dto.id]
                         val rawCover = dto.coverUrl?.let { normalizeUrl(it) }
                         val rawPdf = (dto.pdfUrl ?: dto.fileUrl)?.let { normalizeUrl(it) }
@@ -138,16 +199,22 @@ class BookRepository(
                             imageRes = defaultDrawables[index % defaultDrawables.size],
                             coverUrl = rawCover,
                             pdfUrl = rawPdf,
-                            pages = dto.pages ?: "124 Halaman",
+                            pages = existing?.takeIf { it.isPdfPageCountVerified && it.pdfUrl == rawPdf }?.pages
+                                ?: dto.pages
+                                ?: "124 Halaman",
                             size = dto.size ?: "25.6 MB",
                             category = dto.category ?: "Umum",
                             synopsis = dto.synopsis ?: "",
                             progress = existing?.progress ?: 0,
+                            isInReadingHistory = existing?.isInReadingHistory ?: false,
                             isWishlist = existing?.isWishlist ?: false,
                             isRecommended = dto.isRecommended ?: false,
                             isPopular = dto.isPopular ?: false,
                             lastReadPage = existing?.lastReadPage ?: 1,
                             totalPages = existing?.totalPages ?: 1,
+                            isPdfPageCountVerified = existing?.let {
+                                it.isPdfPageCountVerified && it.pdfUrl == rawPdf
+                            } ?: false,
                             lastReadTimestamp = existing?.lastReadTimestamp ?: 0L,
                             isDownloaded = existing?.isDownloaded ?: false,
                             localPdfPath = existing?.localPdfPath,
@@ -156,6 +223,12 @@ class BookRepository(
                     }
 
                     bookDao.insertBooks(entitiesToInsert)
+
+                    // Hapus buku yang sudah dihapus dari server agar data selalu sinkron dengan CMS
+                    val remoteIds = uniqueRemote.map { it.id }
+                    if (remoteIds.isNotEmpty()) {
+                        bookDao.deleteBooksNotIn(remoteIds)
+                    }
 
                     // Synchronize in-memory DummyData state for backward compatibility
                     val mapped = entitiesToInsert.map { it.toBook() }
@@ -221,6 +294,7 @@ class BookRepository(
             progress = progressPercent,
             page = safePage,
             totalPages = validTotal,
+            pageCountLabel = "$validTotal Halaman",
             timestamp = timestamp
         )
 
@@ -230,19 +304,99 @@ class BookRepository(
         Log.d("REPO_SYNC", "Updated reading progress for book $bookId: page $safePage/$validTotal ($progressPercent%)")
     }
 
-    private fun normalizeUrl(url: String): String {
-        if (url.isEmpty()) return ""
-        val baseUrl = DummyData.currentBaseUrl
-        var result = url
-        if (result.startsWith("/")) {
-            result = "$baseUrl$result"
+    suspend fun updatePdfPageCount(bookId: Int, totalPages: Int) = withContext(Dispatchers.IO) {
+        val verifiedPageCount = totalPages.coerceAtLeast(1)
+        val pageCountLabel = "$verifiedPageCount Halaman"
+        val existingBook = bookDao.getBookById(bookId)
+        if (existingBook != null) {
+            bookDao.updatePdfPageCount(bookId, verifiedPageCount, pageCountLabel)
         } else {
-            result = result
-                .replace("http://localhost:8000", baseUrl)
-                .replace("http://127.0.0.1:8000", baseUrl)
-                .replace("http://10.0.2.2:8000", baseUrl)
-                .replace("http://192.168.0.108:8000", baseUrl)
+            DummyData.allBooks.find { it.id == bookId }?.let { book ->
+                bookDao.insertBook(
+                    book.toEntity(totalPages = verifiedPageCount).copy(
+                        pages = pageCountLabel,
+                        isPdfPageCountVerified = true
+                    )
+                )
+            }
         }
-        return result
+
+        withContext(Dispatchers.Main) {
+            val bookIndex = DummyData.allBooksState.indexOfFirst { it.id == bookId }
+            if (bookIndex >= 0) {
+                DummyData.allBooksState[bookIndex] = DummyData.allBooksState[bookIndex].copy(pages = pageCountLabel)
+            }
+        }
+    }
+
+    suspend fun verifyLocalPdfPageCount(bookId: Int) = withContext(Dispatchers.IO) {
+        try {
+            val booksDir = java.io.File(context.filesDir, "downloaded_books")
+            val pdfFile = java.io.File(booksDir, "book_${bookId}.pdf")
+            val cacheFile = java.io.File(context.cacheDir, "book_${bookId}.pdf")
+            val targetFile = if (pdfFile.exists() && pdfFile.length() > 1000) pdfFile else if (cacheFile.exists() && cacheFile.length() > 1000) cacheFile else null
+
+            if (targetFile != null) {
+                android.os.ParcelFileDescriptor.open(targetFile, android.os.ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                    android.graphics.pdf.PdfRenderer(pfd).use { renderer ->
+                        val pageCount = renderer.pageCount
+                        if (pageCount > 0) {
+                            updatePdfPageCount(bookId, pageCount)
+                        }
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            Log.w("PDF_VERIFY", "Could not verify PDF page count for book $bookId: ${e.message}")
+        }
+    }
+
+    suspend fun hideReadingBookFromShelf(bookId: Int): Boolean = withContext(Dispatchers.IO) {
+        bookDao.hideReadingBook(bookId)
+
+        val token = DummyData.currentUser?.token
+        if (token.isNullOrEmpty()) {
+            return@withContext true
+        }
+
+        try {
+            val response = apiService.hideReadingBookFromShelf(bookId)
+            response.isSuccessful
+        } catch (exception: Exception) {
+            Log.w("REPO_SYNC", "Failed to remove reading shelf item $bookId from server: ${exception.message}")
+            false
+        }
+    }
+
+    fun getAppCacheSizeBytes(): Long {
+        var size = 0L
+        val imgCache = java.io.File(context.cacheDir, "image_cache")
+        if (imgCache.exists()) {
+            size += imgCache.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        }
+        val tempFiles = context.cacheDir.listFiles()
+        tempFiles?.filter { it.isFile && (it.name.endsWith(".tmp") || it.name.endsWith(".pdf")) }?.forEach {
+            size += it.length()
+        }
+        return size
+    }
+
+    suspend fun clearAppCache(): Long = withContext(Dispatchers.IO) {
+        var freed = 0L
+        val imgCache = java.io.File(context.cacheDir, "image_cache")
+        if (imgCache.exists()) {
+            freed += imgCache.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+            imgCache.deleteRecursively()
+        }
+        val tempFiles = context.cacheDir.listFiles()
+        tempFiles?.filter { it.isFile && (it.name.endsWith(".tmp") || it.name.endsWith(".pdf")) }?.forEach {
+            freed += it.length()
+            it.delete()
+        }
+        freed
+    }
+
+    private fun normalizeUrl(url: String): String {
+        return ServerConfig.normalizeBackendUrl(url, context).orEmpty()
     }
 }

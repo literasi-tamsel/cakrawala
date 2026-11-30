@@ -13,6 +13,7 @@
 .externalNativeBuild
 .cxx
 local.properties
+keystore.properties
 # Java Crash Logs
 hs_err_pid*.log
 replay_pid*.log

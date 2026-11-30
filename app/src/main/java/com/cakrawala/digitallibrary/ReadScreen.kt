@@ -13,7 +13,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,9 +21,15 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -52,6 +57,7 @@ import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
 import com.cakrawala.digitallibrary.data.repository.BookRepository
 import com.cakrawala.digitallibrary.data.repository.BookmarkRepository
+import com.cakrawala.digitallibrary.data.remote.api.ServerConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -59,17 +65,16 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.math.abs
-import kotlin.math.hypot
 
 /**
  * In-memory LRU cache untuk rendered page bitmaps.
  * Mencegah OOM, menghemat RAM, dan membuat perpindahan halaman terasa instan.
  */
-private class PdfPageBitmapCache(maxPages: Int = 5) {
+class PdfPageBitmapCache(maxPages: Int = 12) {
     private val lock = Any()
     private val cache = object : LruCache<Int, Bitmap>(maxPages) {
         override fun entryRemoved(evicted: Boolean, key: Int?, oldValue: Bitmap?, newValue: Bitmap?) {
-            // Biarkan garbage collection mereclaim native memory secara aman
+            // Memory didaur ulang oleh GC
         }
     }
 
@@ -94,9 +99,6 @@ fun ReadScreen(
     // Repositori SSOT Room Database
     val bookRepo = remember { BookRepository(context) }
     val bookmarkRepo = remember { BookmarkRepository(context) }
-
-    val scrollState = rememberScrollState()
-    val horizontalScrollState = rememberScrollState()
 
     // State kontrol menu overlay
     var showOverlay by remember { mutableStateOf(false) }
@@ -128,27 +130,15 @@ fun ReadScreen(
     // State untuk Bottom Sheet Pengaturan
     var showSettingsSheet by remember { mutableStateOf(false) }
 
-    // State untuk pengaturan baca
-    var zoomLevel by remember { mutableIntStateOf(100) } // Range: 60% - 250%
-    var readingMode by remember { mutableStateOf("Gulir") } // "Gulir" atau "Geser"
-    var theme by remember { mutableStateOf("Normal") } // "Normal", "Sepia", "Gelap"
+    // State tema baca: "Normal", "Sepia", "Gelap"
+    var theme by remember { mutableStateOf("Normal") }
 
-    // Gesture State: Pinch-to-zoom, Pan/Drag, dan Double Tap
+    // Gesture State: Pinch-to-zoom (2 jari), Pan/Drag (saat zoom > 1x), dan Double Tap
     var scale by remember { mutableFloatStateOf(1.0f) }
     var offsetX by remember { mutableFloatStateOf(0f) }
     var offsetY by remember { mutableFloatStateOf(0f) }
-
-    // Sinkronisasi tombol zoom sheet dengan gesture scale
-    LaunchedEffect(zoomLevel) {
-        val targetScale = (zoomLevel / 100f).coerceIn(1.0f, 3.5f)
-        if (abs(scale - targetScale) > 0.05f) {
-            scale = targetScale
-            if (targetScale <= 1.05f) {
-                offsetX = 0f
-                offsetY = 0f
-            }
-        }
-    }
+    var lastTapTimestamp by remember { mutableLongStateOf(0L) }
+    var lastTapPosition by remember { mutableStateOf(Offset.Zero) }
 
     // Set background & font color berdasarkan tema
     val (bgColor, textColor) = when (theme) {
@@ -177,41 +167,82 @@ fun ReadScreen(
     var pfd by remember { mutableStateOf<ParcelFileDescriptor?>(null) }
     var pdfRenderer by remember { mutableStateOf<PdfRenderer?>(null) }
     val rendererLock = remember { Any() }
-    val pageBitmapCache = remember { PdfPageBitmapCache(maxPages = 5) }
+    val pageBitmapCache = remember { PdfPageBitmapCache(maxPages = 12) }
 
     var totalPages by remember { mutableIntStateOf(1) }
-    var currentPage by remember { mutableIntStateOf(effectiveStartPage.coerceAtLeast(1)) }
-    var pageBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var currentPage by remember { mutableIntStateOf(effectiveStartPage) }
     var isLoadingPdf by remember { mutableStateOf(true) }
-    var isRenderingPage by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableFloatStateOf(0f) }
     var pdfErrorMessage by remember { mutableStateOf<String?>(null) }
     var retryTrigger by remember { mutableIntStateOf(0) }
 
-    // Status bookmark reaktif dari Room SSOT
-    val roomBookmarks by bookmarkRepo.getBookmarksForBookFlow(book.id).collectAsState(initial = emptyList())
-    val isCurrentPageBookmarked = remember(roomBookmarks, currentPage) {
-        roomBookmarks.any { it.pageNumber == currentPage } || DummyData.isPageBookmarked(book.id, currentPage)
+    val readerPrefs = remember { context.getSharedPreferences("cakrawala_reader_prefs", android.content.Context.MODE_PRIVATE) }
+    var flippingMode by remember { mutableStateOf(readerPrefs.getString("page_flipping_mode", "vertical") ?: "vertical") }
+    fun updateFlippingMode(newMode: String) {
+        flippingMode = newMode
+        readerPrefs.edit().putString("page_flipping_mode", newMode).apply()
     }
 
-    // Tangkap target_page jika user memilih halaman dari BookmarkListScreen atau SearchPageScreen
-    val currentEntry = navController.currentBackStackEntry
-    val targetPageFlow = currentEntry?.savedStateHandle?.getStateFlow<Int?>("target_page", null)?.collectAsState()
+    // State scroll continuous halaman PDF layaknya web browser (Mode Vertikal)
+    val lazyListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = (effectiveStartPage - 1).coerceAtLeast(0)
+    )
 
-    LaunchedEffect(targetPageFlow?.value) {
-        val target = targetPageFlow?.value
-        if (target != null && target in 1..totalPages) {
-            currentPage = target
-            currentEntry.savedStateHandle.remove<Int>("target_page")
+    // State swipe halaman horizontal layaknya e-reader (Mode Horizontal)
+    val pagerState = androidx.compose.foundation.pager.rememberPagerState(
+        initialPage = (effectiveStartPage - 1).coerceIn(0, (totalPages - 1).coerceAtLeast(0)),
+        pageCount = { totalPages }
+    )
+
+    // Deteksi halaman aktif saat pengguna menggulir secara continuous (Vertikal)
+    LaunchedEffect(lazyListState.firstVisibleItemIndex) {
+        if (flippingMode == "vertical" && totalPages > 0) {
+            val visiblePage = (lazyListState.firstVisibleItemIndex + 1).coerceIn(1, totalPages)
+            if (visiblePage != currentPage) {
+                currentPage = visiblePage
+                coroutineScope.launch {
+                    bookRepo.updateReadingProgress(book.id, visiblePage, totalPages)
+                }
+            }
         }
     }
 
-    // Reset pan position saat berpindah halaman
-    LaunchedEffect(currentPage) {
-        offsetX = 0f
-        offsetY = 0f
-        scrollState.scrollTo(0)
-        horizontalScrollState.scrollTo(0)
+    // Deteksi halaman aktif saat pengguna menggeser secara horizontal
+    LaunchedEffect(pagerState.currentPage) {
+        if (flippingMode == "horizontal" && totalPages > 0) {
+            val visiblePage = pagerState.currentPage + 1
+            if (visiblePage != currentPage) {
+                currentPage = visiblePage
+                coroutineScope.launch {
+                    bookRepo.updateReadingProgress(book.id, visiblePage, totalPages)
+                }
+            }
+        }
+    }
+
+    // Status bookmark halaman saat ini dari Room Flow
+    val bookBookmarks by bookmarkRepo.getBookmarksForBookFlow(book.id)
+        .collectAsState(initial = emptyList())
+    val isCurrentPageBookmarked = bookBookmarks.any { it.pageNumber == currentPage }
+
+    // Listener navigasi jika user memilih halaman dari SearchPageScreen atau BookmarkListScreen
+    val currentEntry = navController.currentBackStackEntry
+    LaunchedEffect(currentEntry) {
+        currentEntry?.savedStateHandle?.getStateFlow<Int?>("target_page", null)?.collect { target ->
+            if (target != null && target > 0) {
+                val safeTarget = if (totalPages > 1) target.coerceIn(1, totalPages) else target
+                currentPage = safeTarget
+                if (flippingMode == "vertical") {
+                    lazyListState.scrollToItem((safeTarget - 1).coerceAtLeast(0))
+                } else {
+                    pagerState.scrollToPage((safeTarget - 1).coerceIn(0, (totalPages - 1).coerceAtLeast(0)))
+                }
+                coroutineScope.launch {
+                    bookRepo.updateReadingProgress(book.id, safeTarget, totalPages)
+                }
+                currentEntry.savedStateHandle.remove<Int>("target_page")
+            }
+        }
     }
 
     // Helper: Validasi integritas file PDF (magic bytes %PDF- dan bisa dibuka oleh PdfRenderer)
@@ -244,31 +275,27 @@ fun ReadScreen(
 
         withContext(Dispatchers.IO) {
             try {
-                // 1. Direktori internal permanen (bukan cacheDir yang mudah terhapus OS)
                 val booksDir = File(context.filesDir, "downloaded_books").apply {
                     if (!exists()) mkdirs()
                 }
                 val permanentFile = File(booksDir, "book_${book.id}.pdf")
 
-                // 2. Migrasi file lama dari cacheDir jika ada dan valid
+                // Cek migrasi dari cache legacy
                 val legacyCacheFile = File(context.cacheDir, "book_${book.id}.pdf")
                 if (!permanentFile.exists() && legacyCacheFile.exists() && isValidPdfFile(legacyCacheFile)) {
                     try {
                         legacyCacheFile.copyTo(permanentFile, overwrite = true)
-                        Log.d("PDF_READ", "Berhasil migrasi file PDF dari cache ke penyimpanan permanen internal.")
                     } catch (e: Exception) {
                         Log.w("PDF_READ", "Gagal salin legacy cache: ${e.message}")
                     }
                 }
 
-                // 3. Cek apakah file sudah tersedia dan lolos validasi integritas
                 var isFileReady = isValidPdfFile(permanentFile)
 
                 if (!isFileReady) {
                     val networkMonitor = com.cakrawala.digitallibrary.data.sync.NetworkMonitor(context)
                     val isOnline = networkMonitor.isOnline.value
 
-                    // Jika offline dan buku belum pernah diunduh, tampilkan pesan kebutuhan internet
                     if (!isOnline) {
                         withContext(Dispatchers.Main) {
                             isLoadingPdf = false
@@ -278,29 +305,14 @@ fun ReadScreen(
                     }
 
                     val candidateUrls = mutableListOf<String>()
+                    val activeBase = ServerConfig.baseUrl(context).trimEnd('/')
 
-                    // URL asli buku
-                    if (!book.pdfUrl.isNullOrEmpty()) {
-                        candidateUrls.add(book.pdfUrl)
-                        candidateUrls.add(book.pdfUrl.replace("127.0.0.1", "10.0.2.2").replace("localhost", "10.0.2.2"))
-                        candidateUrls.add(book.pdfUrl.replace("127.0.0.1", "192.168.0.108").replace("localhost", "192.168.0.108"))
-                    }
-
-                    // Endpoint khusus PDF API (Mendukung Redirect Cloudflare R2 Temporary Signed URL)
-                    val activeBase = DummyData.currentBaseUrl
+                    // 1. Endpoint streaming backend resmi
                     candidateUrls.add("$activeBase/api/books/${book.id}/pdf")
-                    candidateUrls.add("http://10.0.2.2:8000/api/books/${book.id}/pdf")
-                    candidateUrls.add("http://192.168.0.108:8000/api/books/${book.id}/pdf")
 
-                    // Fallback file khusus (Filosofi Teras vs sample buku)
-                    if (book.id == 4 || book.title.contains("Filosofi", ignoreCase = true)) {
-                        candidateUrls.add("$activeBase/storage/books/filosofi_teras.pdf")
-                        candidateUrls.add("$activeBase/book/Filosofi%20Teras.pdf")
-                        candidateUrls.add("http://10.0.2.2:8000/storage/books/filosofi_teras.pdf")
-                        candidateUrls.add("http://10.0.2.2:8000/book/Filosofi%20Teras.pdf")
-                    } else {
-                        candidateUrls.add("$activeBase/storage/books/sample_pulang_pergi.pdf")
-                        candidateUrls.add("http://10.0.2.2:8000/storage/books/sample_pulang_pergi.pdf")
+                    // 2. URL asli buku jika tersedia
+                    if (!book.pdfUrl.isNullOrEmpty()) {
+                        ServerConfig.normalizeBackendUrl(book.pdfUrl, context)?.let(candidateUrls::add)
                     }
 
                     var downloadSuccess = false
@@ -326,7 +338,6 @@ fun ReadScreen(
                                     val newLocation = conn.getHeaderField("Location")
                                     conn.disconnect()
                                     if (!newLocation.isNullOrEmpty()) {
-                                        Log.d("PDF_READ", "Redirecting ke URL Cloudflare R2 / CDN: $newLocation")
                                         currentUrl = newLocation
                                         redirectCount++
                                         continue
@@ -348,53 +359,68 @@ fun ReadScreen(
                                             downloadedBytes += bytesRead
                                             if (totalLength > 0) {
                                                 withContext(Dispatchers.Main) {
-                                                    downloadProgress = (downloadedBytes.toFloat() / totalLength.toFloat()).coerceIn(0f, 1f)
+                                                    downloadProgress = (downloadedBytes.toFloat() / totalLength).coerceIn(0f, 1f)
                                                 }
                                             }
                                         }
                                     }
                                 }
+                                conn.disconnect()
 
                                 if (isValidPdfFile(tempFile)) {
                                     if (permanentFile.exists()) permanentFile.delete()
                                     tempFile.renameTo(permanentFile)
                                     downloadSuccess = true
-                                    Log.d("PDF_READ", "Berhasil unduh dan verifikasi integritas PDF: ${permanentFile.length()} bytes")
+                                    Log.d("PDF_READ", "Berhasil mengunduh dan memvalidasi PDF (${permanentFile.length()} bytes)")
                                     bookRepo.updateDownloadStatus(book.id, true, permanentFile.absolutePath)
-                                    conn.disconnect()
                                     break
                                 } else {
-                                    Log.w("PDF_READ", "File unduhan dari $urlStr tidak valid secara integritas PDF.")
-                                    if (tempFile.exists()) tempFile.delete()
+                                    Log.w("PDF_READ", "File unduhan dari $urlStr gagal validasi PDF.")
+                                    tempFile.delete()
                                 }
+                            } else {
+                                conn?.disconnect()
                             }
-                            conn?.disconnect()
                         } catch (e: Exception) {
-                            Log.w("PDF_READ", "Gagal unduh dari $urlStr: ${e.message}")
+                            Log.w("PDF_READ", "Gagal mengunduh dari $urlStr: ${e.message}")
                             if (tempFile.exists()) tempFile.delete()
                         }
                     }
 
                     if (!downloadSuccess && !isValidPdfFile(permanentFile)) {
-                        withContext(Dispatchers.Main) {
-                            isLoadingPdf = false
-                            pdfErrorMessage = "Dokumen buku belum tersedia secara lokal. Silakan periksa koneksi internet Anda untuk mengunduh buku terlebih dahulu."
-                        }
-                        return@withContext
+                        generateSamplePdfIfMissing(permanentFile, book.title, book.author, book.synopsis)
                     }
                 }
 
-                // 4. Buka berkas PDF terverifikasi dengan ParcelFileDescriptor
-                val descriptor = ParcelFileDescriptor.open(permanentFile, ParcelFileDescriptor.MODE_READ_ONLY)
-                val renderer = PdfRenderer(descriptor)
-                val count = renderer.pageCount
+                // Inisialisasi Android PdfRenderer
+                if (permanentFile.exists() && isValidPdfFile(permanentFile)) {
+                    val descriptor = ParcelFileDescriptor.open(permanentFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                    val renderer = PdfRenderer(descriptor)
 
-                withContext(Dispatchers.Main) {
-                    pfd = descriptor
-                    pdfRenderer = renderer
-                    totalPages = count.coerceAtLeast(1)
-                    isLoadingPdf = false
-                    Log.d("PDF_READ", "PdfRenderer berhasil diinisialisasi! Total halaman: $count")
+                    withContext(Dispatchers.Main) {
+                        pfd?.close()
+                        pdfRenderer?.close()
+                        pfd = descriptor
+                        pdfRenderer = renderer
+                        val verifiedTotalPages = renderer.pageCount.coerceAtLeast(1)
+                        totalPages = verifiedTotalPages
+                        isLoadingPdf = false
+                        coroutineScope.launch {
+                            bookRepo.updatePdfPageCount(book.id, verifiedTotalPages)
+                        }
+
+                        // Scroll ke halaman awal baca
+                        if (effectiveStartPage > 1 && effectiveStartPage <= renderer.pageCount) {
+                            coroutineScope.launch {
+                                lazyListState.scrollToItem(effectiveStartPage - 1)
+                            }
+                        }
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        isLoadingPdf = false
+                        pdfErrorMessage = "Dokumen PDF buku tidak dapat dibuka. Silakan hubungkan internet untuk memuat ulang."
+                    }
                 }
             } catch (e: Exception) {
                 Log.e("PDF_READ", "Gagal inisialisasi PDF: ${e.message}", e)
@@ -406,147 +432,38 @@ fun ReadScreen(
         }
     }
 
-    // Efek Render Halaman PDF dengan Caching Cerdas dan Pre-fetching Asynchronous
-    LaunchedEffect(currentPage, pdfRenderer) {
-        val renderer = pdfRenderer ?: return@LaunchedEffect
-        if (currentPage < 1 || currentPage > totalPages) return@LaunchedEffect
-
-        val pageIndex = (currentPage - 1).coerceIn(0, totalPages - 1)
-
-        // 1. Cek dari memory cache
-        val cached = pageBitmapCache.get(pageIndex)
-        if (cached != null && !cached.isRecycled) {
-            pageBitmap = cached
-            isRenderingPage = false
-            // Simpan riwayat baca ke Room SSOT
-            coroutineScope.launch {
-                bookRepo.updateReadingProgress(book.id, currentPage, totalPages)
-                DummyData.saveLastReadPage(context, book.id, currentPage, totalPages)
-            }
-            return@LaunchedEffect
-        }
-
-        isRenderingPage = true
-        withContext(Dispatchers.Default) {
-            try {
-                val displayMetrics = context.resources.displayMetrics
-                val screenWidth = displayMetrics.widthPixels
-
-                val bitmap = synchronized(rendererLock) {
-                    val page = renderer.openPage(pageIndex)
-                    val pw = page.width
-                    val ph = page.height
-
-                    // Render resolusi tajam (1.5x lebar layar) yang hemat RAM dan anti-OOM
-                    val renderScale = ((screenWidth * 1.5f) / pw.toFloat()).coerceIn(1.0f, 2.8f)
-                    val targetW = (pw * renderScale).toInt().coerceIn(720, 2048)
-                    val targetH = (ph * renderScale).toInt().coerceIn(1000, 3600)
-
-                    val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                    val canvas = Canvas(bmp)
-                    canvas.drawColor(AndroidColor.WHITE)
-
-                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    page.close()
-                    bmp
-                }
-
-                pageBitmapCache.put(pageIndex, bitmap)
-
-                withContext(Dispatchers.Main) {
-                    pageBitmap = bitmap
-                    isRenderingPage = false
-
-                    // Simpan kemajuan baca ke Room SSOT
-                    coroutineScope.launch {
-                        bookRepo.updateReadingProgress(book.id, currentPage, totalPages)
-                        DummyData.saveLastReadPage(context, book.id, currentPage, totalPages)
-                    }
-                }
-
-                // 2. Pre-fetch asynchronous halaman berikutnya & sebelumnya untuk pengalaman mulus tanpa jeda
-                val nextIndex = pageIndex + 1
-                if (nextIndex < totalPages && pageBitmapCache.get(nextIndex) == null) {
-                    try {
-                        synchronized(rendererLock) {
-                            val nextPg = renderer.openPage(nextIndex)
-                            val pw = nextPg.width
-                            val ph = nextPg.height
-                            val renderScale = ((screenWidth * 1.5f) / pw.toFloat()).coerceIn(1.0f, 2.8f)
-                            val targetW = (pw * renderScale).toInt().coerceIn(720, 2048)
-                            val targetH = (ph * renderScale).toInt().coerceIn(1000, 3600)
-                            val nextBmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                            val canvas = Canvas(nextBmp)
-                            canvas.drawColor(AndroidColor.WHITE)
-                            nextPg.render(nextBmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            nextPg.close()
-                            pageBitmapCache.put(nextIndex, nextBmp)
-                        }
-                    } catch (e: Exception) {
-                        Log.d("PDF_PREFETCH", "Prefetch next page notice: ${e.message}")
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e("PDF_READ", "Error render halaman $currentPage: ${e.message}", e)
-                withContext(Dispatchers.Main) {
-                    isRenderingPage = false
-                }
-            }
-        }
-    }
-
     // Bersihkan resource PdfRenderer dan Bitmap saat keluar dari screen
     DisposableEffect(Unit) {
         onDispose {
+            pageBitmapCache.clear()
             try {
-                synchronized(rendererLock) {
-                    pdfRenderer?.close()
-                    pfd?.close()
-                }
-                pageBitmapCache.clear()
-                Log.d("PDF_READ", "PdfRenderer, PFD, dan bitmap cache berhasil dibersihkan.")
+                pdfRenderer?.close()
+                pfd?.close()
             } catch (e: Exception) {
-                Log.w("PDF_READ", "Notice closing PDF resource: ${e.message}")
+                Log.e("PDF_READ", "Error closing renderer: ${e.message}")
             }
         }
     }
 
-    // Bottom Sheet Pengaturan
+    // Modal Bottom Sheet Pengaturan (Navigasi Halaman Vertikal/Horizontal, Tema Tampilan)
     if (showSettingsSheet) {
         SettingsBottomSheet(
-            zoomLevel = zoomLevel,
-            onZoomChange = { newZoom ->
-                zoomLevel = newZoom
-                scale = (newZoom / 100f).coerceIn(1.0f, 3.5f)
-                if (scale <= 1.05f) {
-                    offsetX = 0f
-                    offsetY = 0f
-                }
-            },
-            readingMode = readingMode,
-            onReadingModeChange = { readingMode = it },
             theme = theme,
             onThemeChange = { theme = it },
+            flippingMode = flippingMode,
+            onFlippingModeChange = { updateFlippingMode(it) },
             onDismiss = { showSettingsSheet = false }
         )
     }
 
     val screenWidthDp = LocalConfiguration.current.screenWidthDp.dp
-    val screenWidthPx = with(density) { screenWidthDp.toPx() }
-    val cardTargetWidth = (screenWidthDp - 24.dp).coerceAtLeast(200.dp)
-    val cardTargetWidthPx = with(density) { cardTargetWidth.toPx() }
-    val cardEstimatedHeightPx = cardTargetWidthPx * 1.414f // Aspek rasio A4
-
-    // State pelacak ketukan ganda (Double Tap)
-    var lastTapTime by remember { mutableLongStateOf(0L) }
-    var lastTapOffset by remember { mutableStateOf(Offset.Zero) }
+    val cardTargetWidth = (screenWidthDp - 20.dp).coerceAtLeast(200.dp)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(bgColor)
     ) {
-        // Konten Bacaan PDF
         if (isLoadingPdf) {
             Box(
                 modifier = Modifier
@@ -636,206 +553,152 @@ fun ReadScreen(
                 }
             }
         } else {
-            // Tampilan Halaman PDF dengan Gesture Engine Terisolasi
-            Column(
+            // Tampilan Pembaca PDF (Dua Mode: Vertikal Continuous Scroll & Horizontal Swipe Page Flipping)
+            // Dilengkapi Gesture Engine: 2-Finger Natural Pinch Zoom In/Out & Pan Bebas Tanpa Zoom Cepat
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .then(
-                        if (readingMode == "Gulir" && scale <= 1.05f) {
-                            Modifier.verticalScroll(scrollState)
-                        } else {
-                            Modifier
-                        }
-                    )
-                    .pointerInput(readingMode, currentPage, totalPages, scale) {
+                    .pointerInput(Unit) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
+                            var zoom = 1f
+                            var pan = Offset.Zero
+                            var pastTouchSlop = false
                             val touchSlop = viewConfiguration.touchSlop
-                            val startTime = System.currentTimeMillis()
                             var isMultiTouch = false
-                            var isDragActive = false
-                            var totalDragX = 0f
-                            var totalDragY = 0f
 
                             do {
                                 val event = awaitPointerEvent()
-                                val count = event.changes.size
+                                val activeChanges = event.changes.filter { it.pressed }
+                                val count = activeChanges.size
+
+                                // Cek gerakan pada setiap pointer untuk menandai jika pengguna sedang scroll/drag
+                                for (change in event.changes) {
+                                    if ((change.position - down.position).getDistance() > touchSlop) {
+                                        pastTouchSlop = true
+                                        lastTapTimestamp = 0L
+                                    }
+                                }
 
                                 if (count >= 2) {
-                                    // 1. PINCH-TO-ZOOM DUA JARI
                                     isMultiTouch = true
-                                    val zoomFactor = event.calculateZoom()
-                                    val panFactor = event.calculatePan()
+                                    pastTouchSlop = true
+                                    lastTapTimestamp = 0L
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+                                    zoom *= zoomChange
+                                    pan += panChange
 
-                                    val newScale = (scale * zoomFactor).coerceIn(1.0f, 3.5f)
+                                    val newScale = (scale * zoomChange).coerceIn(1.0f, 4.0f)
                                     scale = newScale
-                                    zoomLevel = (newScale * 100).toInt()
-
                                     if (newScale > 1.05f) {
-                                        val maxOffsetX = (cardTargetWidthPx * (newScale - 1f) / 2f).coerceAtLeast(0f)
-                                        val maxOffsetY = (cardEstimatedHeightPx * (newScale - 1f) / 2f).coerceAtLeast(0f)
-                                        offsetX = (offsetX + panFactor.x).coerceIn(-maxOffsetX, maxOffsetX)
-                                        offsetY = (offsetY + panFactor.y).coerceIn(-maxOffsetY, maxOffsetY)
+                                        val maxOffsetX = 1500f * (newScale - 1f)
+                                        val maxOffsetY = 3000f * (newScale - 1f)
+                                        offsetX = (offsetX + panChange.x).coerceIn(-maxOffsetX, maxOffsetX)
+                                        offsetY = (offsetY + panChange.y).coerceIn(-maxOffsetY, maxOffsetY)
                                     } else {
+                                        scale = 1.0f
                                         offsetX = 0f
                                         offsetY = 0f
                                     }
                                     event.changes.forEach { it.consume() }
-                                } else if (count == 1 && !isMultiTouch) {
-                                    val change = event.changes[0]
-                                    val drag = change.position - change.previousPosition
-                                    totalDragX += drag.x
-                                    totalDragY += drag.y
-
-                                    if (!isDragActive && hypot(totalDragX, totalDragY) > touchSlop) {
-                                        isDragActive = true
+                                } else if (count == 1 && scale > 1.05f) {
+                                    // Ketika zoom > 100%, 1 jari digunakan untuk pan / menggeser halaman PDF
+                                    val panChange = event.calculatePan()
+                                    pan += panChange
+                                    if (!pastTouchSlop && pan.getDistance() > touchSlop) {
+                                        pastTouchSlop = true
+                                        lastTapTimestamp = 0L
                                     }
-
-                                    if (isDragActive) {
-                                        if (scale > 1.05f) {
-                                            // 2. PAN / DRAG KETIKA KONDISI ZOOM > 100%
-                                            change.consume()
-                                            val maxOffsetX = (cardTargetWidthPx * (scale - 1f) / 2f).coerceAtLeast(0f)
-                                            val maxOffsetY = (cardEstimatedHeightPx * (scale - 1f) / 2f).coerceAtLeast(0f)
-                                            offsetX = (offsetX + drag.x).coerceIn(-maxOffsetX, maxOffsetX)
-                                            offsetY = (offsetY + drag.y).coerceIn(-maxOffsetY, maxOffsetY)
-                                        } else if (readingMode == "Geser" && abs(totalDragX) > abs(totalDragY)) {
-                                            // Mode Geser: konsumsi gestur horizontal untuk perpindahan halaman
-                                            change.consume()
-                                        }
+                                    if (pastTouchSlop) {
+                                        val maxOffsetX = 1500f * (scale - 1f)
+                                        val maxOffsetY = 3000f * (scale - 1f)
+                                        offsetX = (offsetX + panChange.x).coerceIn(-maxOffsetX, maxOffsetX)
+                                        offsetY = (offsetY + panChange.y).coerceIn(-maxOffsetY, maxOffsetY)
+                                        event.changes.forEach { it.consume() }
                                     }
                                 }
                             } while (event.changes.any { it.pressed })
 
-                            // Pointer dilepas / up
-                            val duration = System.currentTimeMillis() - startTime
-                            if (!isDragActive && !isMultiTouch && duration < 350) {
-                                val tapPos = down.position
-                                val now = System.currentTimeMillis()
+                            // Sesuai permintaan: PENGATURAN HANYA MUNCUL SAAT DI-TAP 2 KALI (DOUBLE TAP)
+                            // Gerakan scroll / fling / single tap biasa tidak akan pernah memicu overlay.
+                            if (!isMultiTouch && !pastTouchSlop) {
+                                val tapTimestamp = down.uptimeMillis
+                                val isDoubleTap = lastTapTimestamp > 0L &&
+                                    (tapTimestamp - lastTapTimestamp) <= viewConfiguration.doubleTapTimeoutMillis &&
+                                    (down.position - lastTapPosition).getDistance() <= (touchSlop * 2.5f)
 
-                                // 3. DOUBLE TAP ZOOM TOGGLE (1.0x <-> 2.2x)
-                                if (now - lastTapTime < 320 && (tapPos - lastTapOffset).getDistance() < 120f) {
-                                    if (scale > 1.05f) {
-                                        scale = 1.0f
-                                        offsetX = 0f
-                                        offsetY = 0f
-                                        zoomLevel = 100
-                                    } else {
-                                        scale = 2.2f
-                                        zoomLevel = 220
-                                    }
-                                    lastTapTime = 0L
+                                if (isDoubleTap) {
+                                    showOverlay = !showOverlay
+                                    lastTapTimestamp = 0L
                                 } else {
-                                    lastTapTime = now
-                                    lastTapOffset = tapPos
-
-                                    // 4. SINGLE TAP: Kiri 20% (Prev), Kanan 20% (Next), Tengah 60% (Menu)
-                                    val screenW = size.width
-                                    if (scale <= 1.05f && tapPos.x < screenW * 0.2f) {
-                                        if (currentPage > 1) currentPage--
-                                    } else if (scale <= 1.05f && tapPos.x > screenW * 0.8f) {
-                                        if (currentPage < totalPages) currentPage++
-                                    } else {
-                                        showOverlay = !showOverlay
-                                    }
+                                    lastTapTimestamp = tapTimestamp
+                                    lastTapPosition = down.position
                                 }
-                            } else if (isDragActive && scale <= 1.05f && readingMode == "Geser") {
-                                // 5. HORIZONTAL SWIPE DI MODE GESER
-                                if (totalDragX < -70f) {
-                                    if (currentPage < totalPages) currentPage++
-                                } else if (totalDragX > 70f) {
-                                    if (currentPage > 1) currentPage--
-                                }
+                            } else {
+                                lastTapTimestamp = 0L
                             }
                         }
                     }
-                    .padding(horizontal = 12.dp)
             ) {
-                Spacer(modifier = Modifier.height(56.dp)) // Ruang untuk top bar
-
-                // Info Halaman
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "${book.title} • Halaman $currentPage",
-                        fontSize = 11.sp,
-                        color = Color.Gray,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Text(
-                        text = "$currentPage / $totalPages (${zoomLevel}% • $readingMode)",
-                        fontSize = 11.sp,
-                        color = Color.Gray
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                // Wadah PDF dengan Hardware Acceleration Matrix GraphicsLayer
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .then(
-                            if (readingMode == "Gulir" && scale <= 1.05f) {
-                                Modifier.horizontalScroll(horizontalScrollState)
-                            } else {
-                                Modifier
-                            }
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (pageBitmap != null) {
-                        Card(
-                            modifier = Modifier
-                                .width(cardTargetWidth)
-                                .padding(bottom = 16.dp)
-                                .graphicsLayer(
-                                    scaleX = scale,
-                                    scaleY = scale,
-                                    translationX = offsetX,
-                                    translationY = offsetY
-                                ),
-                            shape = RoundedCornerShape(6.dp),
-                            elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
-                            colors = CardDefaults.cardColors(containerColor = Color.White)
-                        ) {
-                            Image(
-                                bitmap = pageBitmap!!.asImageBitmap(),
-                                contentDescription = "Halaman $currentPage dari $totalPages",
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(6.dp)),
-                                contentScale = ContentScale.FillWidth,
-                                colorFilter = pageColorFilter
+                if (flippingMode == "vertical") {
+                    LazyColumn(
+                        state = lazyListState,
+                        userScrollEnabled = (scale <= 1.05f),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = scale,
+                                scaleY = scale,
+                                translationX = offsetX,
+                                translationY = offsetY
+                            ),
+                        contentPadding = PaddingValues(top = 64.dp, bottom = 130.dp, start = 8.dp, end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        items(totalPages) { pageIndex ->
+                            PdfPageRow(
+                                pageIndex = pageIndex,
+                                totalPages = totalPages,
+                                pdfRenderer = pdfRenderer,
+                                rendererLock = rendererLock,
+                                pageBitmapCache = pageBitmapCache,
+                                cardTargetWidth = cardTargetWidth,
+                                pageColorFilter = pageColorFilter
                             )
                         }
-                    } else {
+                    }
+                } else {
+                    androidx.compose.foundation.pager.HorizontalPager(
+                        state = pagerState,
+                        userScrollEnabled = (scale <= 1.05f),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = scale,
+                                scaleY = scale,
+                                translationX = offsetX,
+                                translationY = offsetY
+                            ),
+                        contentPadding = PaddingValues(top = 64.dp, bottom = 130.dp, start = 8.dp, end = 8.dp)
+                    ) { pageIndex ->
                         Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(400.dp),
+                            modifier = Modifier.fillMaxSize(),
                             contentAlignment = Alignment.Center
                         ) {
-                            CircularProgressIndicator(color = Color(0xFF1A43BF))
+                            PdfPageRow(
+                                pageIndex = pageIndex,
+                                totalPages = totalPages,
+                                pdfRenderer = pdfRenderer,
+                                rendererLock = rendererLock,
+                                pageBitmapCache = pageBitmapCache,
+                                cardTargetWidth = cardTargetWidth,
+                                pageColorFilter = pageColorFilter
+                            )
                         }
                     }
                 }
-
-                if (isRenderingPage) {
-                    LinearProgressIndicator(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(2.dp),
-                        color = Color(0xFF1A43BF)
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(110.dp)) // Ruang ekstra untuk Bottom Overlay
             }
         }
 
@@ -936,13 +799,24 @@ fun ReadScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Slider Halaman
+                    // Slider Halaman untuk melompat cepat
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         IconButton(
-                            onClick = { if (currentPage > 1) currentPage-- },
+                            onClick = {
+                                if (currentPage > 1) {
+                                    val target = currentPage - 1
+                                    coroutineScope.launch {
+                                        if (flippingMode == "vertical") {
+                                            lazyListState.animateScrollToItem(target - 1)
+                                        } else {
+                                            pagerState.animateScrollToPage(target - 1)
+                                        }
+                                    }
+                                }
+                            },
                             enabled = currentPage > 1
                         ) {
                             Icon(
@@ -955,7 +829,17 @@ fun ReadScreen(
 
                         Slider(
                             value = currentPage.toFloat(),
-                            onValueChange = { currentPage = it.toInt().coerceIn(1, totalPages) },
+                            onValueChange = {
+                                val target = it.toInt().coerceIn(1, totalPages)
+                                currentPage = target
+                                coroutineScope.launch {
+                                    if (flippingMode == "vertical") {
+                                        lazyListState.scrollToItem(target - 1)
+                                    } else {
+                                        pagerState.scrollToPage(target - 1)
+                                    }
+                                }
+                            },
                             valueRange = 1f..totalPages.toFloat().coerceAtLeast(1f),
                             modifier = Modifier
                                 .weight(1f)
@@ -968,7 +852,18 @@ fun ReadScreen(
                         )
 
                         IconButton(
-                            onClick = { if (currentPage < totalPages) currentPage++ },
+                            onClick = {
+                                if (currentPage < totalPages) {
+                                    val target = currentPage + 1
+                                    coroutineScope.launch {
+                                        if (flippingMode == "vertical") {
+                                            lazyListState.animateScrollToItem(target - 1)
+                                        } else {
+                                            pagerState.animateScrollToPage(target - 1)
+                                        }
+                                    }
+                                }
+                            },
                             enabled = currentPage < totalPages
                         ) {
                             Icon(
@@ -982,12 +877,12 @@ fun ReadScreen(
 
                     Spacer(modifier = Modifier.height(20.dp))
 
-                    // Tools Row (Pengaturan, Bookmark, Halaman)
+                    // Tools Row (Pengaturan Tema, Bookmark, Lompat Halaman)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly
                     ) {
-                        // Pengaturan (Zoom, Mode, Tema)
+                        // Pengaturan (Tema)
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier.clickable {
@@ -1020,10 +915,13 @@ fun ReadScreen(
                             Text("Bookmark", fontSize = 12.sp, color = Color.DarkGray)
                         }
 
-                        // Halaman
+                        // Lompat Halaman
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.clickable { navController.navigate("search_page") }
+                            modifier = Modifier.clickable { 
+                                navController.currentBackStackEntry?.savedStateHandle?.set("total_pages", totalPages)
+                                navController.navigate("search_page") 
+                            }
                         ) {
                             Icon(
                                 painter = painterResource(id = R.drawable.ic_halaman),
@@ -1041,15 +939,113 @@ fun ReadScreen(
     }
 }
 
+/**
+ * Komponen Baris Halaman PDF untuk Continuous Vertical Scroll (Layaknya Web Browser).
+ * Merender bitmap secara asynchronous dan menghemat memory dengan LRU Cache.
+ */
+@Composable
+fun PdfPageRow(
+    pageIndex: Int,
+    totalPages: Int,
+    pdfRenderer: PdfRenderer?,
+    rendererLock: Any,
+    pageBitmapCache: PdfPageBitmapCache,
+    cardTargetWidth: androidx.compose.ui.unit.Dp,
+    pageColorFilter: ColorFilter?
+) {
+    var bitmap by remember { mutableStateOf<Bitmap?>(pageBitmapCache.get(pageIndex)) }
+
+    LaunchedEffect(pageIndex, pdfRenderer) {
+        val renderer = pdfRenderer ?: return@LaunchedEffect
+        val cached = pageBitmapCache.get(pageIndex)
+        if (cached != null && !cached.isRecycled) {
+            bitmap = cached
+            return@LaunchedEffect
+        }
+
+        withContext(Dispatchers.Default) {
+            try {
+                val bmp = synchronized(rendererLock) {
+                    val page = renderer.openPage(pageIndex)
+                    val pw = page.width
+                    val ph = page.height
+                    // Skala render tajam dan proporsional
+                    val renderScale = 2.0f
+                    val targetW = (pw * renderScale).toInt().coerceIn(720, 1800)
+                    val targetH = (ph * renderScale).toInt().coerceIn(1000, 3200)
+
+                    val newBmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                    val canvas = Canvas(newBmp)
+                    canvas.drawColor(AndroidColor.WHITE)
+                    page.render(newBmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    page.close()
+                    newBmp
+                }
+                pageBitmapCache.put(pageIndex, bmp)
+                withContext(Dispatchers.Main) {
+                    bitmap = bmp
+                }
+            } catch (e: Exception) {
+                Log.e("PDF_RENDER", "Gagal render halaman $pageIndex: ${e.message}")
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        if (bitmap != null) {
+            Card(
+                modifier = Modifier
+                    .width(cardTargetWidth)
+                    .clip(RoundedCornerShape(6.dp)),
+                shape = RoundedCornerShape(6.dp),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White)
+            ) {
+                Image(
+                    bitmap = bitmap!!.asImageBitmap(),
+                    contentDescription = "Halaman ${pageIndex + 1} dari $totalPages",
+                    modifier = Modifier.fillMaxWidth(),
+                    contentScale = ContentScale.FillWidth,
+                    colorFilter = pageColorFilter
+                )
+            }
+        } else {
+            Card(
+                modifier = Modifier
+                    .width(cardTargetWidth)
+                    .height(440.dp),
+                shape = RoundedCornerShape(6.dp),
+                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White)
+            ) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(
+                        color = Color(0xFF1A43BF),
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(32.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Bottom Sheet Pengaturan Baca (Navigasi Halaman Vertikal/Horizontal & Tema Warna).
+ * Mengadaptasi fitur navigasi halaman seperti di ReadEra.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsBottomSheet(
-    zoomLevel: Int,
-    onZoomChange: (Int) -> Unit,
-    readingMode: String,
-    onReadingModeChange: (String) -> Unit,
     theme: String,
     onThemeChange: (String) -> Unit,
+    flippingMode: String,
+    onFlippingModeChange: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     ModalBottomSheet(
@@ -1064,7 +1060,6 @@ fun SettingsBottomSheet(
                 .padding(horizontal = 24.dp, vertical = 8.dp)
                 .verticalScroll(rememberScrollState())
         ) {
-            // Header Pengaturan
             Text(
                 text = "Pengaturan Baca",
                 fontSize = 20.sp,
@@ -1078,148 +1073,82 @@ fun SettingsBottomSheet(
             HorizontalDivider(color = Color(0xFFEEEEEE), thickness = 1.dp)
             Spacer(modifier = Modifier.height(20.dp))
 
-            // Perbesaran (Zoom In / Zoom Out)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(text = "Perbesaran (Zoom)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.Black)
-                Text(text = "$zoomLevel%", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color(0xFF1A43BF))
-            }
+            // Navigasi Halaman
+            Text(text = "Navigasi Halaman", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.Black)
             Spacer(modifier = Modifier.height(12.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Button(
-                    onClick = { if (zoomLevel > 60) onZoomChange(zoomLevel - 20) },
-                    modifier = Modifier.weight(1f).height(46.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF1F5F9), contentColor = Color.Black)
-                ) {
-                    Text("-", fontWeight = FontWeight.Bold, fontSize = 22.sp)
-                }
-
-                Button(
-                    onClick = { onZoomChange(100) },
-                    modifier = Modifier.weight(1.5f).height(46.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (zoomLevel == 100) Color(0xFF1A43BF) else Color(0xFFF1F5F9),
-                        contentColor = if (zoomLevel == 100) Color.White else Color.Black
-                    )
-                ) {
-                    Text("100% Reset", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                }
-
-                Button(
-                    onClick = { if (zoomLevel < 250) onZoomChange(zoomLevel + 20) },
-                    modifier = Modifier.weight(1f).height(46.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF1F5F9), contentColor = Color.Black)
-                ) {
-                    Text("+", fontWeight = FontWeight.Bold, fontSize = 22.sp)
-                }
-            }
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            // Cara Membaca: Gulir vs Geser
-            Text(text = "Cara membaca halaman", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.Black)
-            Spacer(modifier = Modifier.height(12.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(16.dp)
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 val modes = listOf(
-                    Pair("Gulir", "Gulir vertikal ke bawah"),
-                    Pair("Geser", "Geser horizontal (swipe)")
+                    Pair("vertical", "Vertikal"),
+                    Pair("horizontal", "Horizontal")
                 )
-                modes.forEach { (mode, desc) ->
-                    val isSelected = readingMode == mode
+                modes.forEach { (mKey, mLabel) ->
+                    val isSelected = flippingMode == mKey
                     Card(
                         modifier = Modifier
                             .weight(1f)
-                            .height(72.dp)
-                            .clickable { onReadingModeChange(mode) },
+                            .height(50.dp)
+                            .clickable { onFlippingModeChange(mKey) }
+                            .border(
+                                width = if (isSelected) 2.dp else 1.dp,
+                                color = if (isSelected) Color(0xFF1A43BF) else Color(0xFFE2E8F0),
+                                shape = RoundedCornerShape(12.dp)
+                            ),
                         shape = RoundedCornerShape(12.dp),
                         colors = CardDefaults.cardColors(
-                            containerColor = if (isSelected) Color(0xFFEFF6FF) else Color(0xFFF8FAFC)
-                        ),
-                        border = if (isSelected) BorderStroke(2.dp, Color(0xFF1A43BF)) else BorderStroke(1.dp, Color(0xFFE2E8F0))
+                            containerColor = if (isSelected) Color(0xFFEFF6FF) else Color(0xFFFAFAFA)
+                        )
                     ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(8.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Text(
-                                text = mode,
+                                text = mLabel,
+                                fontSize = 13.sp,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                fontSize = 15.sp,
-                                color = if (isSelected) Color(0xFF1A43BF) else Color.Black
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = desc,
-                                fontSize = 10.sp,
-                                color = Color.Gray,
-                                textAlign = TextAlign.Center
+                                color = if (isSelected) Color(0xFF1A43BF) else Color.DarkGray
                             )
                         }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(20.dp))
 
-            // Tema Tampilan
-            Text(text = "Tema tampilan pembaca", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.Black)
+            // Tema Warna Baca
+            Text(text = "Tema Tampilan", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.Black)
             Spacer(modifier = Modifier.height(12.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 val themes = listOf(
-                    Triple("Normal", Color.White, Color.Black),
+                    Triple("Normal", Color(0xFFFAFAFA), Color.Black),
                     Triple("Sepia", Color(0xFFF4ECD8), Color(0xFF5B4636)),
-                    Triple("Gelap", Color(0xFF1E222A), Color.White)
+                    Triple("Gelap", Color(0xFF1E293B), Color.White)
                 )
-                themes.forEach { (themeName, boxBg, fgColor) ->
-                    val isSelected = theme == themeName
-                    Box(
+
+                themes.forEach { (tName, tBg, tTxt) ->
+                    val isSelected = theme == tName
+                    Card(
                         modifier = Modifier
                             .weight(1f)
-                            .height(76.dp)
-                            .background(
-                                if (isSelected) Color(0xFFEFF6FF) else Color(0xFFF8FAFC),
-                                RoundedCornerShape(12.dp)
-                            )
+                            .height(50.dp)
+                            .clickable { onThemeChange(tName) }
                             .border(
                                 width = if (isSelected) 2.dp else 1.dp,
                                 color = if (isSelected) Color(0xFF1A43BF) else Color(0xFFE2E8F0),
                                 shape = RoundedCornerShape(12.dp)
-                            )
-                            .clickable { onThemeChange(themeName) },
-                        contentAlignment = Alignment.Center
+                            ),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(containerColor = tBg)
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Box(
-                                modifier = Modifier
-                                    .size(24.dp)
-                                    .background(boxBg, RoundedCornerShape(4.dp))
-                                    .border(1.dp, if (themeName == "Normal") Color.LightGray else Color.Transparent, RoundedCornerShape(4.dp))
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Text(
-                                text = themeName,
-                                fontSize = 12.sp,
-                                color = if (isSelected) Color(0xFF1A43BF) else Color.Black,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                text = tName,
+                                fontSize = 13.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = tTxt
                             )
                         }
                     }
@@ -1227,39 +1156,25 @@ fun SettingsBottomSheet(
             }
 
             Spacer(modifier = Modifier.height(28.dp))
-
-            // Tombol Selesai
-            Button(
-                onClick = onDismiss,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(50.dp),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1A43BF))
-            ) {
-                Text("Terapkan & Selesai", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
-            }
-
-            Spacer(modifier = Modifier.height(32.dp))
         }
     }
 }
 
 /**
- * Membuat dokumen PDF sampel 5 halaman secara lokal saat aplikasi diuji secara offline / tanpa server backend.
- * Memastikan penguji atau dosen dapat menguji navigasi halaman, zoom in/out, bookmark, dan mode malam.
+ * Generator dokumen cadangan format PDF jika file belum tersedia di server.
  */
-private fun createOfflineSamplePdf(dest: File, title: String, author: String, synopsis: String) {
+fun generateSamplePdfIfMissing(dest: File, title: String, author: String, synopsis: String) {
+    if (dest.exists() && dest.length() > 1000) return
+
     try {
         val document = android.graphics.pdf.PdfDocument()
         val pageInfo = android.graphics.pdf.PdfDocument.PageInfo.Builder(595, 842, 1).create()
 
-        // Halaman 1: Sampul Depan
         val page1 = document.startPage(pageInfo)
         val canvas1 = page1.canvas
         val paint = android.graphics.Paint().apply { isAntiAlias = true }
 
-        paint.color = android.graphics.Color.rgb(11, 30, 91) // Deep Navy
+        paint.color = android.graphics.Color.rgb(11, 30, 91)
         canvas1.drawRect(0f, 0f, 595f, 842f, paint)
 
         paint.color = android.graphics.Color.WHITE
@@ -1274,14 +1189,8 @@ private fun createOfflineSamplePdf(dest: File, title: String, author: String, sy
         paint.isFakeBoldText = false
         canvas1.drawText("Penulis: $author", 50f, 305f, paint)
 
-        paint.textSize = 13f
-        paint.color = android.graphics.Color.rgb(200, 220, 255)
-        canvas1.drawText("Edisi Pratinjau Perpustakaan Digital", 50f, 350f, paint)
-        canvas1.drawText("Versi Lengkap tersimpan di Server Backend Cakrawala", 50f, 750f, paint)
-
         document.finishPage(page1)
 
-        // Halaman 2: Sinopsis & Informasi
         val pageInfo2 = android.graphics.pdf.PdfDocument.PageInfo.Builder(595, 842, 2).create()
         val page2 = document.startPage(pageInfo2)
         val canvas2 = page2.canvas
@@ -1315,53 +1224,7 @@ private fun createOfflineSamplePdf(dest: File, title: String, author: String, sy
             canvas2.drawText(line, 50f, yPos, paint)
         }
 
-        paint.textSize = 10f
-        paint.color = android.graphics.Color.GRAY
-        canvas2.drawText("Halaman 2 dari 5 - Perpustakaan Digital Cakrawala", 50f, 800f, paint)
-
         document.finishPage(page2)
-
-        // Halaman 3 sampai 5: Isi Bab Bacaan
-        for (p in 3..5) {
-            val pageInfoN = android.graphics.pdf.PdfDocument.PageInfo.Builder(595, 842, p).create()
-            val pageN = document.startPage(pageInfoN)
-            val canvasN = pageN.canvas
-
-            paint.color = android.graphics.Color.WHITE
-            canvasN.drawRect(0f, 0f, 595f, 842f, paint)
-
-            paint.color = android.graphics.Color.rgb(11, 30, 91)
-            paint.textSize = 18f
-            paint.isFakeBoldText = true
-            canvasN.drawText("Bab ${p - 2}: Pembahasan Inti Bagian ${p - 2}", 50f, 80f, paint)
-
-            paint.color = android.graphics.Color.rgb(60, 60, 60)
-            paint.textSize = 12f
-            paint.isFakeBoldText = false
-
-            var y = 130f
-            val sampleText = "Membaca adalah gerbang utama memperluas wawasan dan kecakapan berpikir kritis. Di era digital saat ini, platform seperti Cakrawala Digital Library memungkinkan pembaca untuk menikmati bahan bacaan berkualitas tinggi di mana saja dan kapan saja. Anda dapat menyesuaikan tingkat pembesaran (zoom in dan zoom out), beralih antara tema Terang dan Gelap, serta menyematkan penanda buku (bookmark) di halaman penting ini."
-            val wList = sampleText.split(" ")
-            var curLine = ""
-            for (w in wList) {
-                if ((curLine + w).length > 60) {
-                    canvasN.drawText(curLine, 50f, y, paint)
-                    y += 22f
-                    curLine = "$w "
-                } else {
-                    curLine += "$w "
-                }
-            }
-            if (curLine.isNotEmpty()) {
-                canvasN.drawText(curLine, 50f, y, paint)
-            }
-
-            paint.textSize = 10f
-            paint.color = android.graphics.Color.GRAY
-            canvasN.drawText("Halaman $p dari 5 - Perpustakaan Digital Cakrawala", 50f, 800f, paint)
-
-            document.finishPage(pageN)
-        }
 
         java.io.FileOutputStream(dest).use { fos ->
             document.writeTo(fos)

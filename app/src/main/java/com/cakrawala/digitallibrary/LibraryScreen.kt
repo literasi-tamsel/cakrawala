@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -23,51 +24,77 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
+import android.widget.Toast
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LibraryScreen(navController: NavController) {
     var selectedTab by remember { mutableStateOf(0) }
-    
-    // Filter buku berdasarkan tab yang dipilih
-    // Tab 0 = Baca (Progress > 0)
-    // Tab 1 = Wishlist (isWishlist == true)
-    val libraryBooks = if (selectedTab == 0) {
-        DummyData.allBooks.filter { it.progress > 0 }
-    } else {
-        DummyData.allBooks.filter { it.isWishlist }
+    val coroutineScope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val bookRepo = remember { com.cakrawala.digitallibrary.data.repository.BookRepository(context) }
+    val readingBooks by bookRepo.getReadingHistoryBooksFlow().collectAsState(initial = emptyList<Book>())
+    val wishlistBooks by bookRepo.getWishlistBooksFlow().collectAsState(initial = emptyList<Book>())
+
+    var isRefreshing by remember { mutableStateOf(false) }
+
+    fun doRefresh() {
+        coroutineScope.launch {
+            isRefreshing = true
+            bookRepo.syncBooks()
+            isRefreshing = false
+        }
     }
+
+    LaunchedEffect(Unit) {
+        doRefresh()
+    }
+
+    // Filter buku berdasarkan tab yang dipilih dari Room DB (Cache-First) dengan deduplikasi
+    val libraryBooks = (if (selectedTab == 0) {
+        readingBooks
+    } else {
+        if (wishlistBooks.isNotEmpty()) wishlistBooks else DummyData.allBooks.filter { it.isWishlist }
+    }).distinctBy { it.id }.distinctBy { it.title.trim().lowercase() }
 
     Scaffold(
         bottomBar = { BottomNavigationBar(navController, "library") }
     ) { paddingValues ->
-        Column(
+        androidx.compose.material3.pulltorefresh.PullToRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = { doRefresh() },
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.White)
                 .padding(paddingValues)
-                .padding(horizontal = 24.dp)
         ) {
-            Spacer(modifier = Modifier.height(24.dp))
-
-            // Header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.White)
+                    .padding(horizontal = 24.dp)
             ) {
-                Text(
-                    text = "Rak Saya",
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.Black
-                )
-                Icon(
-                    painter = painterResource(id = R.drawable.ic_profil),
-                    contentDescription = "Profile",
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clickable { navController.navigate("profile") }
-                )
+                Spacer(modifier = Modifier.height(24.dp))
+
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Rak Saya",
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.Black
+                    )
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_profil),
+                        contentDescription = "Profile",
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clickable { navController.navigate("profile") },
+                        tint = Color(0xFF1A43BF)
+                    )
             }
 
             Spacer(modifier = Modifier.height(24.dp))
@@ -126,7 +153,11 @@ fun LibraryScreen(navController: NavController) {
                     Spacer(modifier = Modifier.height(24.dp))
                     
                     Text(
-                        text = "Kamu belum menambahkan\nkonten ke daftar",
+                        text = if (selectedTab == 0) {
+                            "Belum ada buku di daftar bacaan"
+                        } else {
+                            "Wishlist kamu masih kosong"
+                        },
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.Black,
@@ -136,7 +167,11 @@ fun LibraryScreen(navController: NavController) {
                     Spacer(modifier = Modifier.height(8.dp))
                     
                     Text(
-                        text = "Cari konten yang sesuai dengan kebutuhan kamu!",
+                        text = if (selectedTab == 0) {
+                            "Mulai membaca buku dan progresnya akan tersimpan di sini."
+                        } else {
+                            "Simpan buku yang menarik agar mudah ditemukan nanti."
+                        },
                         fontSize = 14.sp,
                         color = Color.Gray,
                         textAlign = TextAlign.Center
@@ -156,7 +191,7 @@ fun LibraryScreen(navController: NavController) {
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1A43BF))
                     ) {
-                        Text("Cari Konten", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text("Cari Buku", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     }
                 }
             } else {
@@ -179,10 +214,15 @@ fun LibraryScreen(navController: NavController) {
         }
     }
 }
+}
 
 @Composable
 fun LibraryBookItem(book: Book, tabIndex: Int, onClick: () -> Unit, onReadClick: () -> Unit) {
-    var isFavorite by remember { mutableStateOf(book.isWishlist) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val bookRepo = remember { com.cakrawala.digitallibrary.data.repository.BookRepository(context) }
+    val coroutineScope = rememberCoroutineScope()
+    var isRemovingReadingBook by remember(book.id) { mutableStateOf(false) }
+    val isFavorite = book.isWishlist || DummyData.isBookInWishlist(book.id)
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -191,15 +231,29 @@ fun LibraryBookItem(book: Book, tabIndex: Int, onClick: () -> Unit, onReadClick:
                 .clickable { onClick() }
         ) {
             // Cover Image
-            Image(
-                painter = painterResource(id = book.imageRes),
-                contentDescription = book.title,
-                modifier = Modifier
-                    .width(100.dp)
-                    .height(150.dp)
-                    .clip(RoundedCornerShape(8.dp)),
-                contentScale = ContentScale.Crop
-            )
+            if (!book.coverUrl.isNullOrEmpty()) {
+                coil.compose.AsyncImage(
+                    model = book.coverUrl,
+                    contentDescription = book.title,
+                    modifier = Modifier
+                        .width(100.dp)
+                        .height(150.dp)
+                        .clip(RoundedCornerShape(8.dp)),
+                    contentScale = ContentScale.Crop,
+                    error = painterResource(id = book.imageRes),
+                    placeholder = painterResource(id = book.imageRes)
+                )
+            } else {
+                Image(
+                    painter = painterResource(id = book.imageRes),
+                    contentDescription = book.title,
+                    modifier = Modifier
+                        .width(100.dp)
+                        .height(150.dp)
+                        .clip(RoundedCornerShape(8.dp)),
+                    contentScale = ContentScale.Crop
+                )
+            }
 
             Spacer(modifier = Modifier.width(16.dp))
 
@@ -226,7 +280,7 @@ fun LibraryBookItem(book: Book, tabIndex: Int, onClick: () -> Unit, onReadClick:
                 Spacer(modifier = Modifier.height(8.dp))
                 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(text = "Novel Fiksi", fontSize = 12.sp, color = Color.Gray)
+                    Text(text = book.category, fontSize = 12.sp, color = Color.Gray)
                     Spacer(modifier = Modifier.width(8.dp))
                     Box(modifier = Modifier.size(4.dp).clip(CircleShape).background(Color.LightGray))
                     Spacer(modifier = Modifier.width(8.dp))
@@ -279,8 +333,12 @@ fun LibraryBookItem(book: Book, tabIndex: Int, onClick: () -> Unit, onReadClick:
                         contentDescription = "Favorite",
                         tint = if (isFavorite) Color(0xFFD32F2F) else Color.DarkGray,
                         modifier = Modifier
-                            .size(24.dp)
-                            .clickable { isFavorite = !isFavorite }
+                            .size(28.dp)
+                            .clickable {
+                                coroutineScope.launch {
+                                    bookRepo.toggleWishlist(book.id)
+                                }
+                            }
                     )
                 }
             }
@@ -293,14 +351,36 @@ fun LibraryBookItem(book: Book, tabIndex: Int, onClick: () -> Unit, onReadClick:
                 horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 OutlinedButton(
-                    onClick = { /* TODO: Hapus dari daftar bacaan */ },
+                    onClick = {
+                        coroutineScope.launch {
+                            if (!isRemovingReadingBook) {
+                                isRemovingReadingBook = true
+                                try {
+                                    val remoteRemovalSucceeded = bookRepo.hideReadingBookFromShelf(book.id)
+                                    val message = if (remoteRemovalSucceeded) {
+                                        "Buku dihapus dari Rak Saya. Progres baca tetap tersimpan."
+                                    } else {
+                                        "Dihapus dari Rak Saya di perangkat, tetapi server tidak dapat diperbarui."
+                                    }
+                                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                                } catch (exception: Exception) {
+                                    Toast.makeText(context, "Buku gagal dihapus. Coba lagi.", Toast.LENGTH_SHORT).show()
+                                } finally {
+                                    isRemovingReadingBook = false
+                                }
+                            }
+                        }
+                    },
                     modifier = Modifier
                         .weight(1f)
                         .height(40.dp),
                     shape = RoundedCornerShape(20.dp),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.Black)
                 ) {
-                    Text("Hapus", fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (isRemovingReadingBook) "Menghapus..." else "Hapus dari rak",
+                        fontWeight = FontWeight.Bold
+                    )
                 }
                 
                 OutlinedButton(

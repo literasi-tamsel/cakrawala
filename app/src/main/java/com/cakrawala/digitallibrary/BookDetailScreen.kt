@@ -36,13 +36,24 @@ fun BookDetailScreen(navController: NavController, bookId: Int) {
     val coroutineScope = rememberCoroutineScope()
 
     val roomBook by bookRepo.getBookByIdFlow(bookId).collectAsState(initial = null)
-    val roomRecommended by bookRepo.getRecommendedBooksFlow().collectAsState(initial = emptyList<Book>())
-
-    // Ambil data buku dari Room Database SSOT, fallback ke DummyData
     val book = roomBook ?: DummyData.allBooks.find { it.id == bookId } ?: DummyData.allBooks.firstOrNull()
-    
-    // Data Rekomendasi di bagian bawah
-    val recommendedBooks = if (roomRecommended.isNotEmpty()) roomRecommended else DummyData.recommendedBooks
+
+    val currentCategory = book?.category ?: "Novel Fiksi"
+    val roomCategoryBooks by bookRepo.getBooksByCategoryFlow(currentCategory, book?.id ?: -1).collectAsState(initial = emptyList())
+
+    // Buku berdasarkan kategori saat ini (hanya buku dalam kategori yang sama)
+    val categoryBooks = if (roomCategoryBooks.isNotEmpty()) {
+        roomCategoryBooks
+    } else {
+        DummyData.allBooks.filter {
+            it.category.trim().equals(currentCategory.trim(), ignoreCase = true) && it.id != (book?.id ?: -1)
+        }
+    }
+
+    LaunchedEffect(bookId) {
+        bookRepo.verifyLocalPdfPageCount(bookId)
+        bookRepo.syncBooks()
+    }
 
     if (book == null) {
         // Tampilkan loading atau kosong jika data belum siap
@@ -54,12 +65,7 @@ fun BookDetailScreen(navController: NavController, bookId: Int) {
 
     val isWishlist = book.isWishlist || DummyData.isBookInWishlist(book.id)
     val lastReadPage = remember(book.id) { DummyData.getLastReadPage(context, book.id) }
-    val readButtonText = if (lastReadPage > 1) "Lanjutkan Membaca (Halaman $lastReadPage)" else "Baca Sekarang"
-
-    var isDownloaded by remember { mutableStateOf(false) }
-    LaunchedEffect(book.id) {
-        isDownloaded = bookRepo.isBookDownloaded(book.id)
-    }
+    val readButtonText = if (lastReadPage > 1) "Lanjutkan Membaca" else "Baca Sekarang"
 
     Scaffold(
         bottomBar = {
@@ -103,27 +109,6 @@ fun BookDetailScreen(navController: NavController, bookId: Int) {
                         fontWeight = FontWeight.Bold,
                         fontSize = 16.sp
                     )
-                }
-
-                if (isDownloaded) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    TextButton(
-                        onClick = {
-                            coroutineScope.launch {
-                                bookRepo.deleteDownloadedPdf(book.id)
-                                isDownloaded = false
-                                android.widget.Toast.makeText(context, "File unduhan PDF berhasil dihapus dari perangkat", android.widget.Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth().height(36.dp)
-                    ) {
-                        Text(
-                            text = "Hapus File Unduhan (${book.size})",
-                            color = Color(0xFFD32F2F),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
                 }
             }
         }
@@ -246,18 +231,32 @@ fun BookDetailScreen(navController: NavController, bookId: Int) {
             
             Spacer(modifier = Modifier.height(32.dp))
             
-            // Recommendations
-            SectionHeader(title = "Berdasarkan Kategori", onSeeAllClick = {})
-            Spacer(modifier = Modifier.height(16.dp))
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                items(recommendedBooks) { recommendedBook ->
-                    // Menggunakan ulang komponen BookItem dari HomeScreen.kt
-                    BookItem(recommendedBook, modifier = Modifier.clickable { 
-                        navController.navigate("book_detail/${recommendedBook.id}") 
-                    })
+            // Rekomendasi Berdasarkan Kategori
+            SectionHeader(
+                title = "Berdasarkan Kategori",
+                onSeeAllClick = {
+                    val encoded = java.net.URLEncoder.encode(currentCategory, "UTF-8")
+                    navController.navigate("catalog/$encoded")
                 }
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            if (categoryBooks.isNotEmpty()) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    items(categoryBooks) { relatedBook ->
+                        BookItem(relatedBook, modifier = Modifier.clickable { 
+                            navController.navigate("book_detail/${relatedBook.id}") 
+                        })
+                    }
+                }
+            } else {
+                Text(
+                    text = "Belum ada buku lain dalam kategori ini",
+                    fontSize = 14.sp,
+                    color = Color.Gray,
+                    modifier = Modifier.padding(vertical = 8.dp)
+                )
             }
             
             Spacer(modifier = Modifier.height(24.dp))
