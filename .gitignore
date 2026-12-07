@@ -17,3 +17,9 @@ keystore.properties
 # Java Crash Logs
 hs_err_pid*.log
 replay_pid*.log
+
+# Custom Ignore
+signing.txt
+hs_err_pid*.log
+replay_pid*.log
+.idea/
